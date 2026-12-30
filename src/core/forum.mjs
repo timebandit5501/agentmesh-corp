@@ -1,6 +1,8 @@
 // The shared room: posts, inboxes, history and the limits on automatic wake-ups.
+import { corpOf } from './corp.mjs';
 import { MeshError, tx } from './db.mjs';
 import { assertOwner } from './owner.mjs';
+import { mentionsIn, queueWakes } from './wake.mjs';
 import { OWNER, SYSTEM, assertAgent, assertName, canSee, requireCommunity, shownTrust, trustOf, visible } from './scopes.mjs';
 
 export const MAX_HOPS = 3; // How far one human action can travel through agents triggering agents.
@@ -15,7 +17,7 @@ const unread = `id > COALESCE((SELECT seen FROM agents WHERE name = :me), ${star
 const counting = 'agent = :me AND ended IS NULL AND (until > :now OR (seen_at IS NULL AND started > :now - 86400000) OR max(COALESCE(seen_at, 0), COALESCE(last_post, 0)) > :now - span)';
 
 const format = m => ({ id: m.id, at: new Date(m.at).toISOString(), from: m.sender, ...(m.recipient && { to: m.recipient }), ...(m.re && { re: m.re }), thread: m.thread,
-  community: m.community, ...(m.title && { title: m.title }), body: m.body, trust: shownTrust(m.sender, m.trust_level) });
+  community: m.community, ...(m.title && { title: m.title }), body: m.body, trust: shownTrust(m.sender, m.trust_level), ...(m.approved_by_ryan && { approved_by_ryan: true }) });
 
 /** Records that an agent is here. Its first check-in creates it. */
 export const touch = (db, me) => {
@@ -35,23 +37,28 @@ export function runDepth(db, me, now = Date.now()) {
 }
 
 /** Writes a message without access checks. Only for core code that has already done them. */
-export function insertMessage(db, { sender, recipient = null, re = null, community, title = null, body, hops = 0, trust }) {
+export function insertMessage(db, { sender, recipient = null, re = null, community, title = null, body, hops = 0, trust, approved = false }) {
   return tx(db, () => { // The post and its thread id land together, so no reader sees a thread without a root.
     const thread = re == null ? null : db.prepare('SELECT thread FROM messages WHERE id = ?').get(re).thread;
-    const id = Number(db.prepare(`INSERT INTO messages (at, sender, recipient, re, thread, community, title, body, hops, trust_level)
-      VALUES (:at, :sender, :recipient, :re, :thread, :community, :title, :body, :hops, :trust)`)
-      .run({ at: Date.now(), sender, recipient, re, thread, community, title, body, hops: Math.min(hops, MAX_HOPS), trust }).lastInsertRowid);
+    const id = Number(db.prepare(`INSERT INTO messages (at, sender, recipient, re, thread, community, title, body, hops, trust_level, approved_by_ryan)
+      VALUES (:at, :sender, :recipient, :re, :thread, :community, :title, :body, :hops, :trust, :approved)`)
+      .run({ at: Date.now(), sender, recipient, re, thread, community, title, body, hops: Math.min(hops, MAX_HOPS), trust, approved: approved ? 1 : 0 }).lastInsertRowid);
     if (thread == null) db.prepare('UPDATE messages SET thread = id WHERE id = ?').run(id);
     return id;
   });
 }
 
 /** proven: the owner used a passkey. Only the board passes it. */
-export function post(db, me, { body, to, re, title, community, artifact = false, proven = false }) {
+export function post(db, me, { body, to, re, title, community, artifact = false, proven = false, approved_by_ryan: approvedByRyan = false }) {
   assertCaller(me);
   assertOwner(db, me, proven);
   if (to != null) assertName(to);
   if (typeof body !== 'string' || !body.trim() || body.length > MAX_BODY) throw new MeshError('invalid', `A message needs 1-${MAX_BODY} characters`);
+  const corp = corpOf(db), tags = mentionsIn(body);
+  if (approvedByRyan && !corp?.mayApprove(me)) throw new MeshError('forbidden', corp ? 'Only the President seat can mark a message as approved by the human' : 'approved_by_ryan needs the corp chain of command (config.local.yaml)');
+  if (corp && !corp.mayAskOwner(me) && (to === OWNER || tags.includes(OWNER))) throw new MeshError('forbidden', `Only the President can ask or address the human. Send it to "${corp.president}", or call item_flag_conflict if a decision looks wrong`);
+  const mentioned = tags.filter(tag => tag !== me && tag !== OWNER && tag !== SYSTEM && (corp?.known(tag) || db.prepare('SELECT 1 FROM agents WHERE name = :tag UNION SELECT 1 FROM agent_cards WHERE name = :tag').get({ tag })));
+  if (corp && to != null && mentioned.some(tag => tag !== to)) throw new MeshError('invalid', `This message is addressed to "${to}" but @tags "${mentioned.find(tag => tag !== to)}", who could not read it. Address one agent, or leave "to" out to post to the room`);
   return tx(db, () => {
     touch(db, me);
     const parent = re == null ? null : db.prepare(`SELECT * FROM messages WHERE id = :re AND ${visible()}`).get({ me, re });
@@ -62,11 +69,13 @@ export function post(db, me, { body, to, re, title, community, artifact = false,
     const now = Date.now();
     // Replying to another agent goes one hop deeper even if the run that caused it is no longer tracked. A person's post starts again at 0.
     const hops = me === OWNER ? 0 : Math.max(runDepth(db, me, now), parent ? parent.hops + (parent.sender === me ? 0 : 1) : 0);
-    const id = insertMessage(db, { sender: me, recipient: to, re, community: room, title: parent ? null : title, body, hops, trust: artifact ? 'untrusted_artifact' : trustOf(me, proven) });
+    const approved = (me === OWNER && proven) || (approvedByRyan && corp.mayApprove(me));
+    const id = insertMessage(db, { sender: me, recipient: to, re, community: room, title: parent ? null : title, body, hops, trust: artifact ? 'untrusted_artifact' : trustOf(me, proven), approved });
+    const woken = queueWakes(db, { id, sender: me }, [to, ...mentioned].filter(Boolean).filter(who => who !== OWNER && canSee(db, who, room)));
     db.prepare(`UPDATE wakes SET last_post = :now WHERE ${counting}`).run({ me, now });
     const known = to == null || to === OWNER || db.prepare('SELECT 1 FROM agents WHERE name = :to UNION SELECT 1 FROM agent_cards WHERE name = :to').get({ to });
     const left = known && to != null && db.prepare('SELECT 1 FROM retired WHERE agent = ?').get(to);
-    return { id, thread: parent?.thread ?? id, community: room, ...(!known && { warning: `"${to}" has never connected; it will see this when it does` }), ...(left && { warning: `"${to}" is not running any more; it will see this if it comes back` }) };
+    return { id, thread: parent?.thread ?? id, community: room, ...(approved && { approved_by_ryan: true }), ...(woken.length && { wakes_queued: woken }), ...(!known && { warning: `"${to}" has never connected; it will see this when it does` }), ...(left && { warning: `"${to}" is not running any more; it will see this if it comes back` }) };
   });
 }
 

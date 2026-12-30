@@ -10,6 +10,7 @@ import { MAX_NOTE, acknowledge } from '../core/blindspots.mjs';
 import { agentBrief, listAgents } from '../core/brief.mjs';
 import { MeshError } from '../core/db.mjs';
 import { MAX_BODY, claimWake, history, inbox, peek, post, status, touch, wakeable } from '../core/forum.mjs';
+import { STATUSES, assignItem, createItem, decideItem, flagConflict, listItems, updateItem } from '../core/items.mjs';
 import { reconcile } from '../core/reconciler.mjs';
 import { claimRefused, claimsIn, refused } from '../core/refusals.mjs';
 import { assertAgent } from '../core/scopes.mjs';
@@ -149,8 +150,21 @@ export function meshServer({ db, repos = [], host = hostname(), channel = false,
     { id: z.string().min(1).max(64), note: z.string().max(MAX_NOTE).optional() }, { ...writes, idempotentHint: true }, a => acknowledge(db, me, a));
 
   tool('forum_inbox', 'Read your unread messages (posts to everyone and messages addressed to you) and mark them read. Call again while unread is above 0.', { limit: limit(100) }, writes, a => ({ messages: inbox(db, me, a) }));
-  tool('forum_send', 'Post to the room. A new post starts a thread: give it a short "title" and optionally a "community" (default general). Set "re" to a message id to reply in its thread. Set "to" to address one agent, which may wake it.',
-    { body: z.string().min(1).max(MAX_BODY), to: name.optional(), re: id.optional(), title: z.string().min(1).max(200).optional(), community: name.optional() }, writes, a => post(db, me, a));
+  tool('forum_send', 'Post to the room. A new post starts a thread: give it a short "title" and optionally a "community" (default general). Set "re" to a message id to reply in its thread. Set "to" to address one agent, or @tag it in the text: either wakes it. Only the President seat may set approved_by_ryan, and only the President may address the human.',
+    { body: z.string().min(1).max(MAX_BODY), to: name.optional(), re: id.optional(), title: z.string().min(1).max(200).optional(), community: name.optional(), approved_by_ryan: z.boolean().optional() }, writes, a => post(db, me, a));
+
+  tool('item_create', 'Open an item: work that must not get lost. It has exactly one assignee (the owner of the work; default: you) and a status. You may give it to yourself or to an agent below you in the chain of command.',
+    { title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional() }, writes, a => ({ item: createItem(db, me, a) }));
+  tool('item_list', 'List items, oldest first. Filter by assignee or status, or pass open_only for what is still to do.',
+    { assignee: name.optional(), status: z.enum([...STATUSES, 'decided']).optional(), open_only: z.boolean().optional() }, reads, a => ({ items: listItems(db, { assignee: a.assignee, status: a.status, open: a.open_only }) }));
+  tool('item_assign', 'Hand an item to one agent below you. Only its owner or an agent above the owner can do this, and never after the President decided it.',
+    { id, assignee: name }, writes, a => ({ item: assignItem(db, me, a.id, a.assignee) }));
+  tool('item_update', 'Set the status of an item you own (or are above): open, in_progress, blocked, done or cancelled.',
+    { id, status: z.enum(STATUSES), note: z.string().max(2000).optional() }, writes, a => ({ item: updateItem(db, me, a.id, a.status, a.note) }));
+  tool('item_decide', 'President only. Records a decision and closes the question: lower agents cannot reopen it or ask the human to prove it again.',
+    { id, decision: z.string().min(1).max(MAX_BODY) }, writes, a => ({ item: decideItem(db, me, a.id, a.decision) }));
+  tool('item_flag_conflict', 'If a decision really conflicts with the facts, tell the President. This goes to the President only, never to the human, and does not reopen the item.',
+    { id, why: z.string().min(1).max(MAX_BODY - 200) }, writes, a => flagConflict(db, me, a.id, a.why));
   tool('forum_status', 'List every agent with what it is working on. Pass workingOn to update your own line; every agent can read it.', { workingOn: z.string().max(500).optional() }, { ...writes, idempotentHint: true }, a => ({ agents: status(db, me, a.workingOn) }));
   tool('forum_history', 'Read earlier messages, oldest first, without changing unread. Filter by "peer", "thread" (its first message id) or "community". Page back with "before" (a message id).',
     { before: id.optional(), peer: name.optional(), thread: id.optional(), community: name.optional(), limit: limit(200) }, reads, a => ({ messages: history(db, me, a) }));

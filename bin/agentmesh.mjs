@@ -15,6 +15,7 @@ import { meshHome, openDb } from '../src/core/db.mjs';
 import { inbox, listThreads, post, readThread, register } from '../src/core/forum.mjs';
 import { hasPasskey, newCode, passkeys } from '../src/core/owner.mjs';
 import { startReconciler } from '../src/core/reconciler.mjs';
+import { startWakes } from '../src/core/wake.mjs';
 import { ownerClaims, refused } from '../src/core/refusals.mjs';
 import { assertAgent, callerOf } from '../src/core/scopes.mjs';
 import { HARNESS, addPeer, automation, bridgeText, checkInText, connectText, peerSetup, scheduleText, sensorFor } from '../src/core/setup.mjs';
@@ -188,7 +189,7 @@ async function start({ values: { open } }, { worker: withWorker = false } = {}) 
     const { sensors, broken } = loadSensors(home);
     broken.forEach(({ name, message }) => console.error(`agentmesh: sensor ${name} is off: ${message}`));
     watching = startSensors(db, sensors, { repos: config.repos, broken: broken.map(b => b.name) });
-    ends.push(() => watching.stop(), startReconciler(db), finder.start());
+    ends.push(() => watching.stop(), startReconciler(db), finder.start(), startWakes(db));
   } catch (error) {
     await end(); // Otherwise the parts that did start would keep running without the rest.
     if (error.code !== 'EADDRINUSE') throw error;

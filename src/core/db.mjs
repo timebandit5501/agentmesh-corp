@@ -80,6 +80,17 @@ const MIGRATIONS = [`
 `, `
   CREATE TABLE passkeys (id TEXT PRIMARY KEY, public_key TEXT NOT NULL, alg INTEGER NOT NULL, label TEXT NOT NULL, transports TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, used_at INTEGER);
   CREATE TABLE passkey_codes (digest TEXT PRIMARY KEY, until INTEGER NOT NULL, tries INTEGER NOT NULL);
+`, `
+  -- Corp tweaks: a flag for "the human approved this" that only the President seat can set, open items with exactly one owner, and wake pushes.
+  ALTER TABLE messages ADD COLUMN approved_by_ryan INTEGER NOT NULL DEFAULT 0 CHECK (approved_by_ryan IN (0, 1));
+  CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL, creator TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'blocked', 'done', 'cancelled', 'decided')),
+    decision TEXT, decided_by TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE INDEX items_owner ON items(owner, status);
+  CREATE TABLE item_events (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), at INTEGER NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
+  CREATE TABLE wake_deliveries (id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL REFERENCES messages(id), agent TEXT NOT NULL, created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sending', 'delivered', 'failed')), attempts INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER, done_at INTEGER, last_error TEXT,
+    UNIQUE (message_id, agent));
 `];
 
 const open = new WeakSet(); // Connections with a transaction in progress, so helpers can be called inside one.

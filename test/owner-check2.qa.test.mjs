@@ -359,6 +359,11 @@ const mcpInputs = {
     return { task_id: q.id, expected_revision: q.revision, reply: BODY };
   },
   task_cancel: c => ({ task_id: c.task.task_id }),
+  item_create: () => ({ title: BODY }),
+  item_assign: () => ({ id: 1, assignee: AGENT }),
+  item_update: () => ({ id: 1, status: 'open' }),
+  item_decide: () => ({ id: 1, decision: BODY }),
+  item_flag_conflict: () => ({ id: 1, why: BODY }),
 };
 // Pipe the same request through the real stdio transport without touching the user's MCP server.
 async function stdio(c, payload) {
