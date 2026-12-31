@@ -87,3 +87,24 @@ test('verification survives a restart', t => {
   const [row] = listItems(again, { status: 'verified' });
   assert.deepEqual([row.id, row.verifier, row.approved_version], [item.id, 'worker-b', 1]);
 });
+
+test('a retried create makes one item, and the key cannot be reused for other work', t => {
+  const { db } = setup(t);
+  const send = title => createItem(db, 'prez', { title, assignee: 'lead-a', verifier: 'worker-b', idempotency_key: 'k1' });
+  const first = send('Once');
+  assert.equal(send('Once').id, first.id);
+  code(() => send('Other'), 'conflict');
+  assignItem(db, 'prez', first.id, 'lead-b');
+  assert.equal(send('Once').id, first.id, 'a later hand-over does not break the retry');
+  assert.equal(listItems(db).length, 1);
+});
+
+test('a stale writer is refused, and a refused verify leaves nothing behind', t => {
+  const { db } = setup(t), item = task(db);
+  updateItem(db, 'lead-a', item.id, 'done', 'first pass');
+  code(() => updateItem(db, 'lead-a', item.id, 'blocked', '', 1), 'conflict');
+  approveItem(db, 'worker-b', item.id, 2);
+  const before = JSON.stringify([listItems(db), itemHistory(db, item.id)]);
+  code(() => updateItem(db, 'worker-b', item.id, 'verified', 'and a note'), 'invalid');
+  assert.equal(JSON.stringify([listItems(db), itemHistory(db, item.id)]), before);
+});

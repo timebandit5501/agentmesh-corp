@@ -24,8 +24,8 @@ const pulse = z.strictObject({
 const mail = z.strictObject({ limit: z.number().int().min(1).max(100).optional() });
 const number = z.coerce.number().int().positive(), lookup = z.strictObject({ thread: number.optional(), community: name.optional(), peer: name.optional(), before: number.optional(), limit: number.max(200).optional() });
 const message = z.strictObject({ body: z.string().min(1).max(MAX_BODY), title: z.string().min(1).max(200).optional(), to: name.optional(), re: id.optional(), community: name.optional(), approved_by_ryan: z.boolean().optional() });
-const itemNew = z.strictObject({ title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional(), verifier: name.optional() });
-const itemWho = z.strictObject({ assignee: name }), itemStatus = z.strictObject({ status: z.enum([...STATUSES, VERIFIED]), note: z.string().max(2000).optional() });
+const itemNew = z.strictObject({ title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional(), verifier: name.optional(), idempotency_key: z.string().min(1).max(200).optional() });
+const itemWho = z.strictObject({ assignee: name }), itemStatus = z.strictObject({ status: z.enum([...STATUSES, VERIFIED]), note: z.string().max(2000).optional(), expected_version: z.number().int().positive().optional() });
 const itemApproval = z.strictObject({ version: z.number().int().positive() });
 const itemDecision = z.strictObject({ decision: z.string().min(1).max(MAX_BODY) }), itemConflict = z.strictObject({ why: z.string().min(1).max(MAX_BODY - 200) });
 
@@ -72,7 +72,7 @@ async function route(db, me, { method, path, query, body }) {
   if (item?.[2] && method === 'POST') {
     const at = Number(item[1]), act = {
       assign: async () => ({ item: assignItem(db, me, at, checkJson(itemWho, await body()).assignee) }),
-      status: async () => { const b = checkJson(itemStatus, await body()); return { item: updateItem(db, me, at, b.status, b.note) }; },
+      status: async () => { const b = checkJson(itemStatus, await body()); return { item: updateItem(db, me, at, b.status, b.note, b.expected_version) }; },
       approve: async () => ({ item: approveItem(db, me, at, checkJson(itemApproval, await body()).version) }),
       decide: async () => ({ item: decideItem(db, me, at, checkJson(itemDecision, await body()).decision) }),
       conflict: async () => flagConflict(db, me, at, checkJson(itemConflict, await body()).why),

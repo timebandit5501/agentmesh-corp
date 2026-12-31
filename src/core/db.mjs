@@ -96,6 +96,8 @@ const MIGRATIONS = [`
   ALTER TABLE items ADD COLUMN verifier TEXT CHECK (verifier IS NULL OR verifier <> owner);
   ALTER TABLE items ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
   ALTER TABLE items ADD COLUMN verified_version INTEGER;
+  ALTER TABLE items ADD COLUMN idempotency_key TEXT;
+  CREATE UNIQUE INDEX items_once ON items(creator, idempotency_key) WHERE idempotency_key IS NOT NULL;
   CREATE TABLE item_approvals (item_id INTEGER NOT NULL REFERENCES items(id), version INTEGER NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (item_id, version, approver));
 `];
 

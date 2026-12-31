@@ -46,7 +46,7 @@ const assertNotDecided = (db, me, item) => {
   if (item.status === 'decided' && !(corp ? corp.mayApprove(me) : me === item.decided_by)) throw new MeshError('forbidden', `Item #${item.id} was decided by "${item.decided_by}". That closes it. If you think the decision does not fit the facts, call item_flag_conflict: it goes to the President and nobody else`);
 };
 
-export function createItem(db, me, { title, body = '', assignee = me, verifier = null }) {
+export function createItem(db, me, { title, body = '', assignee = me, verifier = null, idempotency_key: key = null }) {
   caller(me);
   text(title, MAX_TITLE, 'A title', 1); text(body, MAX_TEXT, 'The body');
   assertMayGive(db, me, assignee);
@@ -54,8 +54,15 @@ export function createItem(db, me, { title, body = '', assignee = me, verifier =
     assertAgent(verifier);
     if (verifier === assignee) throw new MeshError('invalid', 'The owner and the verifier must be different agents');
   }
+  if (key !== null) text(key, MAX_TITLE, 'An idempotency key', 1);
   return tx(db, () => {
-    const now = Date.now(), id = Number(db.prepare('INSERT INTO items (title, body, owner, creator, verifier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(title, body, assignee, me, verifier, now, now).lastInsertRowid);
+    const sent = key === null ? null : db.prepare('SELECT * FROM items WHERE creator = ? AND idempotency_key = ?').get(me, key);
+    if (sent) { // A retry returns the item it made. The same key for different work is a mistake.
+      const first = db.prepare("SELECT detail FROM item_events WHERE item_id = ? AND kind = 'created'").get(sent.id);
+      if (sent.title !== title || sent.body !== body || first.detail !== assignee || sent.verifier !== verifier) throw new MeshError('conflict', `That idempotency key already made item #${sent.id} with different content`);
+      return show(db, sent);
+    }
+    const now = Date.now(), id = Number(db.prepare('INSERT INTO items (title, body, owner, creator, verifier, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(title, body, assignee, me, verifier, key, now, now).lastInsertRowid);
     event(db, id, me, 'created', assignee);
     return show(db, load(db, id));
   });
@@ -76,13 +83,14 @@ export function assignItem(db, me, id, to) {
   });
 }
 
-export function updateItem(db, me, id, status, note = '') {
+export function updateItem(db, me, id, status, note = '', expectedVersion) {
   caller(me);
   if (status !== VERIFIED && !STATUSES.includes(status)) throw new MeshError('invalid', `status must be one of ${[...STATUSES, VERIFIED].join(', ')}. Only the President can use item_decide`);
   text(note, MAX_TEXT, 'The note');
   return tx(db, () => {
     const item = load(db, id), was = statusOf(item);
     assertNotDecided(db, me, item);
+    if (expectedVersion !== undefined && expectedVersion !== item.version) throw new MeshError('conflict', `Item #${id} is at version ${item.version}, not ${expectedVersion}. Read it again before changing it`);
     if (status === VERIFIED) return verify(db, me, item, note);
     assertMayChange(db, me, item);
     // A note is new work, and so is reopening finished work: either starts a version that no earlier approval covers.
