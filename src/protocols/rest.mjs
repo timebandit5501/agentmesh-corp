@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { agentBrief } from '../core/brief.mjs';
 import { MeshError } from '../core/db.mjs';
 import { MAX_BODY, history, inbox, peek, post, touch } from '../core/forum.mjs';
-import { STATUSES, assignItem, createItem, decideItem, flagConflict, itemHistory, listItems, updateItem } from '../core/items.mjs';
+import { STATUSES, VERIFIED, approveItem, assignItem, createItem, decideItem, flagConflict, itemHistory, listItems, updateItem } from '../core/items.mjs';
 import { check, checkJson } from '../core/refusals.mjs';
 import { MAX_SESSIONS, STATES } from '../core/sessions.mjs';
 import { duration } from '../sensors/collectors/shared.mjs';
@@ -24,8 +24,9 @@ const pulse = z.strictObject({
 const mail = z.strictObject({ limit: z.number().int().min(1).max(100).optional() });
 const number = z.coerce.number().int().positive(), lookup = z.strictObject({ thread: number.optional(), community: name.optional(), peer: name.optional(), before: number.optional(), limit: number.max(200).optional() });
 const message = z.strictObject({ body: z.string().min(1).max(MAX_BODY), title: z.string().min(1).max(200).optional(), to: name.optional(), re: id.optional(), community: name.optional(), approved_by_ryan: z.boolean().optional() });
-const itemNew = z.strictObject({ title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional() });
-const itemWho = z.strictObject({ assignee: name }), itemStatus = z.strictObject({ status: z.enum(STATUSES), note: z.string().max(2000).optional() });
+const itemNew = z.strictObject({ title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional(), verifier: name.optional() });
+const itemWho = z.strictObject({ assignee: name }), itemStatus = z.strictObject({ status: z.enum([...STATUSES, VERIFIED]), note: z.string().max(2000).optional() });
+const itemApproval = z.strictObject({ version: z.number().int().positive() });
 const itemDecision = z.strictObject({ decision: z.string().min(1).max(MAX_BODY) }), itemConflict = z.strictObject({ why: z.string().min(1).max(MAX_BODY - 200) });
 
 function decode(text) {
@@ -66,12 +67,13 @@ async function route(db, me, { method, path, query, body }) {
     return { status: 200, data: { items: listItems(db, { assignee: wanted.assignee, status: wanted.status, open: wanted.open === '1' }) } };
   }
   if (path === '/v1/items' && method === 'POST') return { status: 201, data: { item: createItem(db, me, checkJson(itemNew, await body())) } };
-  const item = /^\/v1\/items\/(\d{1,12})(?:\/(assign|status|decide|conflict|history))?$/.exec(path);
+  const item = /^\/v1\/items\/(\d{1,12})(?:\/(assign|status|approve|decide|conflict|history))?$/.exec(path);
   if (item?.[2] === 'history' && method === 'GET') return { status: 200, data: { events: itemHistory(db, Number(item[1])) } };
   if (item?.[2] && method === 'POST') {
     const at = Number(item[1]), act = {
       assign: async () => ({ item: assignItem(db, me, at, checkJson(itemWho, await body()).assignee) }),
       status: async () => { const b = checkJson(itemStatus, await body()); return { item: updateItem(db, me, at, b.status, b.note) }; },
+      approve: async () => ({ item: approveItem(db, me, at, checkJson(itemApproval, await body()).version) }),
       decide: async () => ({ item: decideItem(db, me, at, checkJson(itemDecision, await body()).decision) }),
       conflict: async () => flagConflict(db, me, at, checkJson(itemConflict, await body()).why),
     }[item[2]];

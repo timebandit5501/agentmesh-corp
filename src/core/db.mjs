@@ -91,6 +91,12 @@ const MIGRATIONS = [`
   CREATE TABLE wake_deliveries (id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL REFERENCES messages(id), agent TEXT NOT NULL, created_at INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sending', 'delivered', 'failed')), attempts INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER, done_at INTEGER, last_error TEXT,
     UNIQUE (message_id, agent));
+`, `
+  -- Independent verification: a task may name a verifier, who is not its owner. Approval is for one version of the work.
+  ALTER TABLE items ADD COLUMN verifier TEXT CHECK (verifier IS NULL OR verifier <> owner);
+  ALTER TABLE items ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE items ADD COLUMN verified_version INTEGER;
+  CREATE TABLE item_approvals (item_id INTEGER NOT NULL REFERENCES items(id), version INTEGER NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (item_id, version, approver));
 `];
 
 const open = new WeakSet(); // Connections with a transaction in progress, so helpers can be called inside one.

@@ -6,6 +6,8 @@ import { post } from './forum.mjs';
 import { assertAgent } from './scopes.mjs';
 
 export const STATUSES = ['open', 'in_progress', 'blocked', 'done', 'cancelled'];
+/** 'verified' is not stored in the status column: it is a done item whose current version its verifier verified. */
+export const VERIFIED = 'verified';
 const MAX_TITLE = 200, MAX_TEXT = 8000;
 
 const text = (value, max, what, min = 0) => {
@@ -19,7 +21,10 @@ const load = (db, id) => {
   return item;
 };
 const event = (db, id, actor, kind, detail = null) => db.prepare('INSERT INTO item_events (item_id, at, actor, kind, detail) VALUES (?, ?, ?, ?, ?)').run(id, Date.now(), actor, kind, detail);
-const show = item => ({ id: item.id, title: item.title, body: item.body, assignee: item.owner, creator: item.creator, status: item.status, ...(item.decision && { decision: item.decision, decided_by: item.decided_by }),
+const statusOf = item => item.status === 'done' && item.verified_version === item.version ? VERIFIED : item.status;
+const approved = (db, item) => Boolean(item.verifier) && Boolean(db.prepare('SELECT 1 FROM item_approvals WHERE item_id = ? AND version = ? AND approver = ?').get(item.id, item.version, item.verifier));
+const show = (db, item) => ({ id: item.id, title: item.title, body: item.body, assignee: item.owner, creator: item.creator, status: statusOf(item), version: item.version,
+  ...(item.verifier && { verifier: item.verifier, approved_version: approved(db, item) ? item.version : null }), ...(item.decision && { decision: item.decision, decided_by: item.decided_by }),
   created: new Date(item.created_at).toISOString(), updated: new Date(item.updated_at).toISOString() });
 
 /** An agent may give an item to itself, or to an agent below it. */
@@ -31,6 +36,7 @@ const assertMayGive = (db, me, to) => {
 /** Whoever holds an item, and anyone above them, may change it. */
 const assertMayChange = (db, me, item) => {
   const corp = corpOf(db);
+  if (me === item.verifier) return; // The verifier may send work back, whatever its rank.
   if (corp && me !== item.owner && !(corp.rank(me) < corp.rank(item.owner))) throw new MeshError('forbidden', `Item #${item.id} belongs to "${item.owner}". Only it, or an agent above it, can change it`);
   if (!corp && me !== item.owner && me !== item.creator) throw new MeshError('forbidden', `Item #${item.id} belongs to "${item.owner}". Only it or its creator can change it`);
 };
@@ -40,14 +46,18 @@ const assertNotDecided = (db, me, item) => {
   if (item.status === 'decided' && !(corp ? corp.mayApprove(me) : me === item.decided_by)) throw new MeshError('forbidden', `Item #${item.id} was decided by "${item.decided_by}". That closes it. If you think the decision does not fit the facts, call item_flag_conflict: it goes to the President and nobody else`);
 };
 
-export function createItem(db, me, { title, body = '', assignee = me }) {
+export function createItem(db, me, { title, body = '', assignee = me, verifier = null }) {
   caller(me);
   text(title, MAX_TITLE, 'A title', 1); text(body, MAX_TEXT, 'The body');
   assertMayGive(db, me, assignee);
+  if (verifier !== null) {
+    assertAgent(verifier);
+    if (verifier === assignee) throw new MeshError('invalid', 'The owner and the verifier must be different agents');
+  }
   return tx(db, () => {
-    const now = Date.now(), id = Number(db.prepare('INSERT INTO items (title, body, owner, creator, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(title, body, assignee, me, now, now).lastInsertRowid);
+    const now = Date.now(), id = Number(db.prepare('INSERT INTO items (title, body, owner, creator, verifier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(title, body, assignee, me, verifier, now, now).lastInsertRowid);
     event(db, id, me, 'created', assignee);
-    return show(load(db, id));
+    return show(db, load(db, id));
   });
 }
 
@@ -56,25 +66,61 @@ export function assignItem(db, me, id, to) {
   return tx(db, () => {
     const item = load(db, id);
     assertNotDecided(db, me, item);
+    if (me === item.verifier) throw new MeshError('forbidden', `"${me}" verifies item #${id}, so it cannot hand it over`);
     assertMayChange(db, me, item);
     assertMayGive(db, me, to);
+    if (to === item.verifier) throw new MeshError('invalid', `"${to}" verifies item #${id}, so it cannot also own it`);
     db.prepare('UPDATE items SET owner = ?, updated_at = ? WHERE id = ?').run(to, Date.now(), id);
     event(db, id, me, 'assigned', `${item.owner} -> ${to}`);
-    return show(load(db, id));
+    return show(db, load(db, id));
   });
 }
 
 export function updateItem(db, me, id, status, note = '') {
   caller(me);
-  if (!STATUSES.includes(status)) throw new MeshError('invalid', `status must be one of ${STATUSES.join(', ')}. Only the President can use item_decide`);
+  if (status !== VERIFIED && !STATUSES.includes(status)) throw new MeshError('invalid', `status must be one of ${[...STATUSES, VERIFIED].join(', ')}. Only the President can use item_decide`);
   text(note, MAX_TEXT, 'The note');
+  return tx(db, () => {
+    const item = load(db, id), was = statusOf(item);
+    assertNotDecided(db, me, item);
+    if (status === VERIFIED) return verify(db, me, item, note);
+    assertMayChange(db, me, item);
+    // A note is new work, and so is reopening finished work: either starts a version that no earlier approval covers.
+    const reopened = (item.status === 'done' || item.status === 'cancelled') && status !== item.status;
+    const version = item.version + (note || reopened ? 1 : 0);
+    db.prepare('UPDATE items SET status = ?, version = ?, updated_at = ? WHERE id = ?').run(status, version, Date.now(), id);
+    event(db, id, me, 'status', `${was} -> ${status}${note ? `: ${note}` : ''}`);
+    return show(db, load(db, id));
+  });
+}
+
+/** Only the named verifier, only on done work, and only after it approved the current version. */
+function verify(db, me, item, note) {
+  if (me !== item.verifier) throw new MeshError('forbidden', item.verifier ? `Only "${item.verifier}" can verify item #${item.id}` : `Item #${item.id} has no verifier, so it cannot be verified`);
+  if (note) throw new MeshError('invalid', 'A note would start a new version. Verify without one');
+  if (item.status !== 'done') throw new MeshError('conflict', `Item #${item.id} is ${item.status}; only done work can be verified`);
+  if (!approved(db, item)) throw new MeshError('conflict', `Version ${item.version} of item #${item.id} is not approved yet`);
+  if (item.verified_version !== item.version) {
+    db.prepare('UPDATE items SET verified_version = version, updated_at = ? WHERE id = ?').run(Date.now(), item.id);
+    event(db, item.id, me, VERIFIED, `version ${item.version}`);
+  }
+  return show(db, load(db, item.id));
+}
+
+/** The verifier approves one exact version. Approval never carries to a later one. */
+export function approveItem(db, me, id, version) {
+  caller(me);
   return tx(db, () => {
     const item = load(db, id);
     assertNotDecided(db, me, item);
-    assertMayChange(db, me, item);
-    db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), id);
-    event(db, id, me, 'status', `${item.status} -> ${status}${note ? `: ${note}` : ''}`);
-    return show(load(db, id));
+    if (me !== item.verifier) throw new MeshError('forbidden', item.verifier ? `Only "${item.verifier}" can approve item #${id}` : `Item #${id} has no verifier`);
+    if (version !== item.version) throw new MeshError('conflict', `Version ${version} is not current; item #${id} is at version ${item.version}`);
+    if (item.status === 'cancelled') throw new MeshError('conflict', `Item #${id} is cancelled`);
+    if (!approved(db, item)) {
+      db.prepare('INSERT INTO item_approvals (item_id, version, approver, at) VALUES (?, ?, ?, ?)').run(id, version, me, Date.now());
+      event(db, id, me, 'approved', `version ${version}`);
+    }
+    return show(db, load(db, id));
   });
 }
 
@@ -88,7 +134,7 @@ export function decideItem(db, me, id, decision) {
     const item = load(db, id);
     db.prepare("UPDATE items SET status = 'decided', decision = ?, decided_by = ?, updated_at = ? WHERE id = ?").run(decision, me, Date.now(), id);
     event(db, id, me, 'decided', decision);
-    return show(load(db, id));
+    return show(db, load(db, id));
   });
 }
 
@@ -102,14 +148,14 @@ export function flagConflict(db, me, id, why) {
     const item = load(db, id);
     event(db, id, me, 'conflict', why);
     const sent = post(db, me, { to: corp.president, title: `Conflict on item #${id}: ${item.title}`.slice(0, 200), body: `Item #${id} (${item.status}${item.decision ? `, decided: ${item.decision}` : ''}). ${why}` });
-    return { item: show(load(db, id)), sent_to: corp.president, message: sent.id };
+    return { item: show(db, load(db, id)), sent_to: corp.president, message: sent.id };
   });
 }
 
 export function listItems(db, { assignee, status, open = false } = {}) {
-  const rows = db.prepare(`SELECT * FROM items WHERE (:owner IS NULL OR owner = :owner) AND (:status IS NULL OR status = :status)
+  const rows = db.prepare(`SELECT * FROM items WHERE (:owner IS NULL OR owner = :owner) AND (:status IS NULL OR CASE WHEN status = 'done' AND verified_version = version THEN 'verified' ELSE status END = :status)
     AND (:open = 0 OR status IN ('open', 'in_progress', 'blocked')) ORDER BY id`).all({ owner: assignee ?? null, status: status ?? null, open: open ? 1 : 0 });
-  return rows.map(show);
+  return rows.map(row => show(db, row));
 }
 
 export const itemHistory = (db, id) => { load(db, id); return db.prepare('SELECT at, actor, kind, detail FROM item_events WHERE item_id = ? ORDER BY id').all(id).map(e => ({ ...e, at: new Date(e.at).toISOString() })); };
