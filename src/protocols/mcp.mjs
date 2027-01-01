@@ -154,11 +154,11 @@ export function meshServer({ db, repos = [], host = hostname(), channel = false,
     { body: z.string().min(1).max(MAX_BODY), to: name.optional(), re: id.optional(), title: z.string().min(1).max(200).optional(), community: name.optional(), approved_by_ryan: z.boolean().optional() }, writes, a => post(db, me, a));
 
   tool('item_create', 'Open an item: work that must not get lost. It has exactly one assignee (the owner of the work; default: you) and a status. You may give it to yourself or to an agent below you in the chain of command.',
-    { title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional(), verifier: name.optional(), idempotency_key: z.string().min(1).max(200).optional() }, writes, a => ({ item: createItem(db, me, a) }));
+    { title: z.string().min(1).max(200), body: z.string().max(MAX_BODY).optional(), assignee: name.optional(), verifier: name.optional(), community: name.optional(), idempotency_key: z.string().min(1).max(200).optional() }, writes, a => ({ item: createItem(db, me, a) }));
   tool('item_list', 'List items, oldest first. Filter by assignee or status, or pass open_only for what is still to do.',
-    { assignee: name.optional(), status: z.enum([...STATUSES, VERIFIED, 'decided']).optional(), open_only: z.boolean().optional() }, reads, a => ({ items: listItems(db, { assignee: a.assignee, status: a.status, open: a.open_only }) }));
+    { assignee: name.optional(), status: z.enum([...STATUSES, VERIFIED, 'decided']).optional(), open_only: z.boolean().optional() }, reads, a => ({ items: listItems(db, { viewer: me, assignee: a.assignee, status: a.status, open: a.open_only }) }));
   tool('item_assign', 'Hand an item to one agent below you. Only its owner or an agent above the owner can do this, and never after the President decided it.',
-    { id, assignee: name }, writes, a => ({ item: assignItem(db, me, a.id, a.assignee) }));
+    { id, assignee: name, expected_version: z.number().int().positive().optional() }, writes, a => ({ item: assignItem(db, me, a.id, a.assignee, a.expected_version) }));
   tool('item_update', 'Set the status of an item you own, verify, or are above: open, in_progress, blocked, done or cancelled. Its verifier may also set verified, after approving the current version of done work. A note starts a new version.',
     { id, status: z.enum([...STATUSES, VERIFIED]), note: z.string().max(2000).optional(), expected_version: z.number().int().positive().optional() }, writes, a => ({ item: updateItem(db, me, a.id, a.status, a.note, a.expected_version) }));
   tool('item_approve', 'Verifier only: approve the current version of an item you verify. You never verify your own work.',

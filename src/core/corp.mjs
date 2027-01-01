@@ -21,11 +21,12 @@ const schema = z.strictObject({
   chain: z.array(z.array(name).min(1)).min(2),
   wake: z.record(name, z.strictObject({ url: z.url({ protocol: /^https?$/ }), secret: z.string().min(1).max(500).optional() })).default({}),
   wake_max_per_hour: z.number().int().min(1).max(1000).default(30),
+  scoped: z.array(name).default([]), // Seats that only read and update their own tasks in communities they are members of.
 });
 
 /** Builds the rules from a plain object. Throws a readable Error when the table is not a clean chain. */
 export function makeCorp(raw) {
-  const { chain, wake, wake_max_per_hour: wakeMax } = schema.parse(raw);
+  const { chain, wake, wake_max_per_hour: wakeMax, scoped } = schema.parse(raw);
   if (chain[0].length !== 1 || chain[0][0] !== OWNER) throw new Error(`config.local: the first rank must be exactly [${OWNER}]`);
   if (chain[1].length !== 1) throw new Error('config.local: the second rank must be exactly one agent, the President');
   const rank = new Map([[OWNER, 0]]);
@@ -35,9 +36,11 @@ export function makeCorp(raw) {
     rank.set(agent, index + 1);
   }));
   for (const agent of Object.keys(wake)) if (!rank.has(agent) || agent === OWNER) throw new Error(`config.local: wake.${agent} is not an agent in the chain`);
+  for (const agent of scoped) if (!rank.has(agent) || rank.get(agent) < 2) throw new Error(`config.local: scoped "${agent}" must be an agent below the President`);
   const president = chain[1][0], depth = chain.length;
   const rankOf = who => who === SYSTEM ? 0 : rank.get(who) ?? depth; // An agent that is not in the table sits below everyone.
   return {
+    isScoped: who => scoped.includes(who),
     president, wake: new Map(Object.entries(wake)), wakeMax, known: name => rank.has(name),
     rank: rankOf,
     /** Strictly above: nobody gives work to their own rank or to a superior. */

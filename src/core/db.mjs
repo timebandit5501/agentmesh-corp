@@ -1,5 +1,5 @@
 // The single source of truth: one SQLite file in WAL mode, shared by every process on this machine.
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from './sqlite.mjs';
@@ -19,7 +19,7 @@ export class MeshError extends Error {
 }
 
 // Each entry upgrades the schema by one version. Append to this list; never edit an entry that has shipped.
-const MIGRATIONS = [`
+export const MIGRATIONS = [`
   CREATE TABLE communities (name TEXT PRIMARY KEY, audience TEXT NOT NULL, restricted INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1)));
   INSERT INTO communities (name, audience) VALUES ('general', 'team'), ('activity', 'team'), ('ideas', 'team'), ('lounge', 'team'), ('ops', 'team'), ('drift', 'team');
 
@@ -97,6 +97,7 @@ const MIGRATIONS = [`
   ALTER TABLE items ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
   ALTER TABLE items ADD COLUMN verified_version INTEGER;
   ALTER TABLE items ADD COLUMN idempotency_key TEXT;
+  ALTER TABLE items ADD COLUMN community TEXT;
   CREATE UNIQUE INDEX items_once ON items(creator, idempotency_key) WHERE idempotency_key IS NOT NULL;
   CREATE TABLE item_approvals (item_id INTEGER NOT NULL REFERENCES items(id), version INTEGER NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (item_id, version, approver));
 `];
@@ -118,6 +119,25 @@ export function tx(db, fn) {
   } finally { open.delete(db); }
 }
 
+/**
+ * Keeps a copy of a database from an older version before it is upgraded, because the older AgentMesh cannot open the upgraded one.
+ * To roll back: stop every AgentMesh process, move mesh.db, mesh.db-wal and mesh.db-shm aside, and copy the .bak file to mesh.db.
+ */
+function backupBeforeUpgrade(db, file) {
+  const { user_version: version } = db.prepare('PRAGMA user_version').get();
+  const backup = `${file}.v${version}.bak`;
+  if (!version || version >= MIGRATIONS.length || existsSync(backup)) return;
+  const part = `${backup}.${process.pid}.part`;
+  rmSync(part, { force: true });
+  closeSync(openSync(part, 'wx', 0o600)); // VACUUM INTO accepts an empty file and keeps its mode.
+  db.prepare('VACUUM INTO ?').run(part);
+  const copy = new DatabaseSync(part);
+  const copied = copy.prepare('PRAGMA user_version').get().user_version;
+  copy.close();
+  if (copied === version) renameSync(part, backup);
+  else rmSync(part, { force: true }); // Another process upgraded first, and it has made the backup.
+}
+
 export function openDb(file = join(meshHome(), 'mesh.db')) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   // SQLite would let other accounts on macOS and Linux read a new file, and its WAL files copy the mode. Never done to a file that exists: closing it would drop the locks of other connections in this process.
@@ -133,6 +153,7 @@ export function openDb(file = join(meshHome(), 'mesh.db')) {
     }
   }
   try {
+    if (file !== ':memory:') backupBeforeUpgrade(db, file);
     tx(db, () => { // The version is read inside the write lock, so only one process applies each migration.
       const { user_version: version } = db.prepare('PRAGMA user_version').get();
       if (version > MIGRATIONS.length) throw new Error(`This database is at schema version ${version}, newer than this AgentMesh (${MIGRATIONS.length}). Update AgentMesh.`);
