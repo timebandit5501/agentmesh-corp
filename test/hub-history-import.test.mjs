@@ -70,7 +70,8 @@ test('a dry run writes nothing; applying keeps senders, times, text and threads,
   assert.equal(importHistory(db, plan(), { apply: true }).added, 0, 'running it again adds nothing');
   post(db, 'lead-a', { body: 'carrying on', community: 'hub-main', re: seen[0].id });
   assert.equal(inbox(db, 'worker-b').length, 1, 'new mail arrives as usual');
-  assert.throws(() => importHistory(db, plan(), { apply: true }), /differ from the source/);
+  const later = importHistory(db, plan(), { apply: true });
+  assert.deepEqual([later.added, later.ids], [0, done.ids], 'newer posts do not stop the ids being recovered');
 });
 
 test('tampering and incomplete exports are refused', () => {
@@ -179,4 +180,30 @@ test('history lands read for the owner, and rows that could wake or were changed
   }
   db.prepare('INSERT INTO wake_deliveries (message_id, agent, created_at) VALUES (?, ?, 0)').run(first, 'lead-a');
   assert.throws(() => importHistory(db, plan(), { apply: true }), /wake-ups attached/);
+});
+
+test('a rerun with other Hub ids or another map is refused, even when the text and times match', t => {
+  const { db } = setup(t);
+  const done = importHistory(db, plan(), { apply: true });
+  const renumbered = source();
+  renumbered.rooms.main = [message(10, 'agt_a', 'first é \u007f 😀', 10), message(20, 'agt_c', '@worker-b old note', 30), message(50, 'agt_b', 'reply', 50, 10)];
+  renumbered.mentions[0].message_id = 20;
+  assert.equal(importHistory(setup(t).db, plan(renumbered)).messages, 4, 'valid by itself');
+  for (const apply of [false, true]) assert.throws(() => importHistory(db, plan(renumbered), { apply }), /another export or map/);
+  assert.throws(() => importHistory(db, plan(source(), { ...MAP, agents: { ...MAP.agents, agt_unused: 'someone' } }), { apply: true }), /another export or map/);
+  assert.deepEqual(importHistory(db, plan()).ids, done.ids);
+  assert.equal(count(db, 'messages'), 4);
+});
+
+test('the owner and the hub must both be seated, and no one else', t => {
+  const { db } = setup(t);
+  for (const seat of ['owner', 'agentmesh']) {
+    db.prepare("DELETE FROM agent_communities WHERE agent = ? AND community = 'hub-side'").run(seat);
+    for (const apply of [false, true]) assert.throws(() => importHistory(db, plan(), { apply }), /members of "hub-side" are not exactly/);
+    db.prepare("INSERT INTO agent_communities (agent, community) VALUES (?, 'hub-side')").run(seat);
+  }
+  assert.equal(count(db, 'messages'), 0);
+  assert.equal(importHistory(db, plan(), { apply: true }).added, 4);
+  const top = db.prepare('SELECT max(id) AS id FROM messages').get().id;
+  assert.equal(db.prepare("SELECT seen FROM agents WHERE name = 'owner'").get().seen, top);
 });

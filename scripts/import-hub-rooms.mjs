@@ -10,6 +10,8 @@
 // holding no other messages. Members must match who could read the room on the Hub; only the importer may be a member without a Hub identity.
 // Every Hub identity that could read a room needs a mapped seat in it; revoke it on the Hub first if it should not have one. The owner's read mark moves past
 // the history too; the hub's own name reads no mail. --id-map needs --apply, and an existing file is accepted only when it already holds exactly those ids.
+// The import records, in the database and in the same transaction, which export and map it took and each Hub room and id with its new id. A rerun is accepted
+// only for that same export content and map, and the id map comes only from that record. One import per database.
 // Message ids change, because ids here are global and Hub ids are per room. The @name mentions stay in the text; the Hub's separate mention feed is
 // not copied (each entry is only checked for its room, message, author and text, not against the message's own mention list or time), and nothing is marked as approved by the human.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -112,7 +114,8 @@ export function verifyRooms(bundle, { key, principal, keyId }) {
     groups.set(m.agent_id, { agent_id: m.agent_id, count: group.count + 1, tip: m.id });
   }
   need(canonical(start.agents) === canonical([...groups.keys()].sort().map(k => groups.get(k))), 'the mention totals differ');
-  return { agents, rooms: roomNames, messages, mentions: mentions.length };
+  // Everything the Hub said, without the time of export, so the same content exported again is recognised.
+  return { agents, rooms: roomNames, messages, mentions: mentions.length, sha256: digest({ catalog: first.catalog, rooms: Object.fromEntries(messages), mentions }) };
 }
 
 /** What each message must look like here, oldest first. Throws with every problem at once, as ids and names only. */
@@ -156,23 +159,31 @@ export function planHistory(source, map) {
     position.set(`${room}\n${row.id}`, planned.length);
     planned.push({ room, source: row.id, community, sender: map.agents[row.agent_id], at: row.created_at, body: row.text, re: row.reply_to === null ? null : position.get(`${room}\n${row.reply_to}`) });
   }
-  return { planned, rooms, mentions: source.mentions };
+  return { planned, rooms, mentions: source.mentions, identity: { source: source.sha256, map: digest(map) } };
 }
 
 /** Writes the history in one transaction, reads it back, and refuses to keep anything that differs from the plan. */
-export function importHistory(db, { planned, rooms, mentions }, { apply = false } = {}) {
-  const shape = m => ({ community: m.community, sender: m.sender, at: m.at, body: m.body, re: m.re });
-  const report = { rooms: rooms.length, messages: planned.length, mentions_checked_not_copied: mentions, source_digest: digest(planned.map(shape)) };
+export function importHistory(db, { planned, rooms, mentions, identity }, { apply = false } = {}) {
+  const shape = m => ({ room: m.room, source: m.source, community: m.community, sender: m.sender, at: m.at, body: m.body, re: m.re });
+  const report = { rooms: rooms.length, messages: planned.length, mentions_checked_not_copied: mentions, source_digest: digest(planned.map(shape)), full_source_digest: identity.source, map_digest: identity.map };
   const communities = rooms.map(r => r.community), marks = communities.map(() => '?').join();
-  const here = () => communities.length ? db.prepare(`SELECT * FROM messages WHERE community IN (${marks}) ORDER BY id`).all(...communities) : [];
-  const readBack = rows => {
-    const index = new Map(rows.map((r, i) => [r.id, i]));
-    return rows.map((r, i) => ({ community: r.community, sender: r.sender, at: r.at, body: r.body, re: r.re === null ? null : index.get(r.re),
-      clean: r.recipient === null && r.title === null && r.pinned === 0 && r.hops === 0 && r.approved_by_ryan === 0 && r.trust_level === 'peer_agent' && r.thread === (r.re === null ? r.id : rows[index.get(r.re)]?.thread), i }));
-  };
-  const same = rows => {
-    const back = readBack(rows);
-    return back.length === planned.length && back.every(r => r.clean) && digest(back.map(shape)) === report.source_digest;
+  const anyThere = () => communities.length > 0 && Boolean(db.prepare(`SELECT 1 FROM messages WHERE community IN (${marks}) LIMIT 1`).get(...communities));
+  const recorded = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_history_import'").get() && db.prepare('SELECT * FROM hub_history_import').get();
+  // Reads the messages by the recorded ids, never by looking for matching text, and checks that each is still what was imported.
+  const verified = () => {
+    const find = db.prepare('SELECT message FROM hub_history_ids WHERE room = ? AND source = ?'), message = db.prepare('SELECT * FROM messages WHERE id = ?');
+    const woken = db.prepare('SELECT 1 FROM wake_deliveries WHERE message_id = ?');
+    const ids = planned.map(m => find.get(m.room, m.source)?.message);
+    need(db.prepare('SELECT count(*) AS n FROM hub_history_ids').get().n === planned.length && ids.every(id => id !== undefined), 'the import record differs from the source');
+    const back = planned.map((m, i) => {
+      const r = message.get(ids[i]), thread = m.re === null ? ids[i] : message.get(ids[m.re])?.thread;
+      need(r && r.recipient === null && r.title === null && r.pinned === 0 && r.hops === 0 && r.approved_by_ryan === 0 && r.trust_level === 'peer_agent' && r.thread === thread && r.re === (m.re === null ? null : ids[m.re]),
+        'imported messages differ from the source');
+      return { room: m.room, source: m.source, community: r.community, sender: r.sender, at: r.at, body: r.body, re: m.re };
+    });
+    need(digest(back) === report.source_digest, 'imported messages differ from the source');
+    need(!ids.some(id => woken.get(id)), 'imported messages have wake-ups attached');
+    return planned.map((m, i) => [m.room, m.source, ids[i]]);
   };
   // Read inside the write transaction when applying, so nobody can change who is in a community between the check and the insert.
   const checkTarget = () => {
@@ -180,8 +191,9 @@ export function importHistory(db, { planned, rooms, mentions }, { apply = false 
     const problems = new Set();
     for (const r of rooms) {
       if (!closed.get(r.community)) problems.add(`community "${r.community}" is missing or not restricted`);
-      const seated = db.prepare('SELECT agent FROM agent_communities WHERE community = ?').all(r.community).map(x => x.agent).filter(a => a !== OWNER && a !== SYSTEM);
-      if (seated.sort().join() !== [...new Set(r.members)].sort().join()) problems.add(`the members of "${r.community}" are not exactly the mapped members`);
+      // Exactly the mapped members, plus the owner and the hub's own name, which every restricted community has.
+      const seated = db.prepare('SELECT agent FROM agent_communities WHERE community = ?').all(r.community).map(x => x.agent);
+      if (seated.sort().join() !== [...new Set([...r.members, OWNER, SYSTEM])].sort().join()) problems.add(`the members of "${r.community}" are not exactly the mapped members, the owner and "${SYSTEM}"`);
     }
     need(!problems.size, `not importable:\n  ${[...problems].join('\n  ')}`);
   };
@@ -194,17 +206,20 @@ export function importHistory(db, { planned, rooms, mentions }, { apply = false 
     const waiting = members.filter(me => unread.get({ me }).n > 0);
     need(!waiting.length, `not importable: unread messages are waiting for ${waiting.join(', ')}; let them read first, or import into a fresh database`);
   };
+  // The ids of an earlier import of exactly this, or nothing when there is none and the communities are empty.
   const existing = () => {
-    const rows = here();
-    if (!rows.length) return false;
-    need(same(rows), 'these communities already hold messages that differ from the source; import into empty communities');
-    const woken = db.prepare('SELECT 1 FROM wake_deliveries WHERE message_id = ?');
-    need(!rows.some(r => woken.get(r.id)), 'messages already in these communities have wake-ups attached, so they were not imported; import into empty communities');
-    return true;
+    const record = recorded();
+    if (record) {
+      need(record.source_sha256 === identity.source && record.map_sha256 === identity.map, 'this database already holds an import of another export or map');
+      return verified();
+    }
+    need(!anyThere(), 'these communities already hold messages that were not imported; import into empty communities');
+    return null;
   };
   const write = () => {
     checkTarget();
-    if (existing()) return { ...report, added: 0, destination_digest: report.source_digest, ids: ids(here()) };
+    const before = existing();
+    if (before) return { ...report, added: 0, destination_digest: report.source_digest, ids: before };
     checkUnread();
     const insert = db.prepare(`INSERT INTO messages (at, sender, re, thread, community, body, trust_level) VALUES (?, ?, ?, ?, ?, ?, 'peer_agent')`);
     const made = [];
@@ -217,14 +232,19 @@ export function importHistory(db, { planned, rooms, mentions }, { apply = false 
     // A seat is not a contact, so its time stays at 0. Everybody who can read the history starts after it.
     const top = made.at(-1)?.id;
     if (top) for (const me of members) db.prepare('INSERT INTO agents (name, at, seen) VALUES (?, 0, ?) ON CONFLICT(name) DO UPDATE SET seen = max(seen, excluded.seen)').run(me, top);
-    const rows = here();
-    need(same(rows), 'what was written differs from the source');
-    return { ...report, added: planned.length, destination_digest: report.source_digest, ids: ids(rows) };
+    const behind = db.prepare('SELECT 1 FROM agents WHERE name = ? AND seen >= ?');
+    need(!top || members.every(me => behind.get(me, top)), 'a read mark was not moved past the history');
+    db.exec(`CREATE TABLE hub_history_import (id INTEGER PRIMARY KEY CHECK (id = 1), source_sha256 TEXT NOT NULL, map_sha256 TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE hub_history_ids (room TEXT NOT NULL, source INTEGER NOT NULL, message INTEGER NOT NULL UNIQUE, PRIMARY KEY (room, source))`);
+    db.prepare('INSERT INTO hub_history_import VALUES (1, ?, ?, ?)').run(identity.source, identity.map, Date.now());
+    const note = db.prepare('INSERT INTO hub_history_ids VALUES (?, ?, ?)');
+    planned.forEach((m, i) => note.run(m.room, m.source, made[i].id));
+    return { ...report, added: planned.length, destination_digest: report.source_digest, ids: verified() };
   };
-  const ids = rows => planned.map((m, i) => [m.room, m.source, rows[i].id]);
   if (apply) return { applied: true, ...tx(db, write) };
   checkTarget();
-  if (existing()) return { applied: false, ...report, ids: ids(here()) };
+  const before = existing();
+  if (before) return { applied: false, ...report, ids: before };
   checkUnread();
   return { applied: false, ...report };
 }
