@@ -1,0 +1,101 @@
+// Connector sign-in, driven by the MCP SDK's own OAuth client, with made-up seats.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { auth, UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { useCorp } from '../src/core/corp.mjs';
+import { openDb } from '../src/core/db.mjs';
+import { listening, serveHub } from '../src/protocols/http.mjs';
+import { approveSignIn, pendingSignIns, revokeSignIns } from '../src/protocols/oauth.mjs';
+
+const CHAIN = [['owner'], ['prez'], ['lead-a'], ['seat']];
+const freePort = () => new Promise(done => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); });
+async function rig(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth-')), db = openDb(join(dir, 'mesh.db'));
+  useCorp(db, { chain: CHAIN, scoped: ['seat'] });
+  const port = await freePort(), base = `http://127.0.0.1:${port}`;
+  const hub = serveHub({ db, repos: [] }, { port, oauth_url: base });
+  await listening(hub, port);
+  t.after(() => { hub.closeAllConnections(); hub.close(); db.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  return { db, base };
+}
+const provider = () => {
+  const kept = {};
+  return { kept, redirectUrl: 'http://127.0.0.1:1/callback', clientMetadata: { client_name: 'test connector', redirect_uris: ['http://127.0.0.1:1/callback'], token_endpoint_auth_method: 'none' },
+    clientInformation: () => kept.client, saveClientInformation: v => { kept.client = v; }, tokens: () => kept.tokens, saveTokens: v => { kept.tokens = v; },
+    redirectToAuthorization: url => { kept.url = url; }, saveCodeVerifier: v => { kept.verifier = v; }, codeVerifier: () => kept.verifier, state: () => 'st-1' };
+};
+const get = url => fetch(url, { redirect: 'manual' });
+const form = (base, fields) => fetch(`${base}/oauth/token`, { method: 'POST', body: new URLSearchParams(fields) });
+
+/** Goes from nothing to tokens, the way a connector does, with the operator approving in the middle. */
+async function signIn(db, base, p) {
+  assert.equal(await auth(p, { serverUrl: `${base}/mcp` }), 'REDIRECT');
+  const waiting = (await get(p.kept.url)).headers.get('location');
+  const code = /letter-spacing:.1em">(\w{8})</.exec(await (await get(waiting)).text())[1];
+  assert.deepEqual(pendingSignIns(db).map(r => [r.code, r.client]), [[code, 'test connector']]);
+  assert.throws(() => approveSignIn(db, { code, agent: 'lead-a', redirectHost: '127.0.0.1:1' }), /not a scoped seat/);
+  assert.throws(() => approveSignIn(db, { code, agent: 'seat', redirectHost: 'claude.ai' }), /would be sent to/);
+  approveSignIn(db, { code, agent: 'seat', redirectHost: '127.0.0.1:1' });
+  const back = new URL((await get(waiting)).headers.get('location'));
+  assert.equal(back.searchParams.get('state'), 'st-1');
+  assert.equal((await get(waiting)).status, 400, 'the code is handed out once');
+  return back.searchParams.get('code');
+}
+
+test('a connector discovers, registers, is approved for one scoped seat, and uses only the scoped tools', async t => {
+  const { db, base } = await rig(t), p = provider();
+  const first = await fetch(`${base}/mcp`, { method: 'POST' });
+  assert.equal(first.status, 401);
+  assert.match(first.headers.get('www-authenticate'), /resource_metadata=".*oauth-protected-resource"/);
+  const code = await signIn(db, base, p);
+  assert.equal(await auth(p, { serverUrl: `${base}/mcp`, authorizationCode: code }), 'AUTHORIZED');
+  const client = new Client({ name: 'c', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { authProvider: p }));
+  assert.deepEqual((await client.listTools()).tools.map(x => x.name).sort(), ['forum_history', 'forum_inbox', 'forum_send', 'item_list', 'item_update']);
+  await client.close();
+  const bearer = { authorization: `Bearer ${p.kept.tokens.access_token}` };
+  assert.equal((await fetch(`${base}/agents/prez/.well-known/agent-card.json`, { headers: bearer })).status, 403);
+  assert.ok(!JSON.stringify(db.prepare('SELECT * FROM oauth_tokens').all()).includes(p.kept.tokens.access_token), 'only hashes are kept');
+
+  const old = p.kept.tokens.refresh_token, id = p.kept.client.client_id;
+  const renewed = await (await form(base, { grant_type: 'refresh_token', refresh_token: old, client_id: id })).json();
+  assert.ok(renewed.access_token);
+  assert.equal((await form(base, { grant_type: 'refresh_token', refresh_token: old, client_id: id })).status, 400);
+  assert.equal((await fetch(`${base}/v1/messages`, { headers: { authorization: `Bearer ${renewed.access_token}` } })).status, 401, 'reuse ends the whole sign-in');
+});
+
+test('a wrong verifier, an unknown redirect, revocation and losing the scope all shut the door', async t => {
+  const { db, base } = await rig(t), p = provider();
+  const code = await signIn(db, base, p), id = p.kept.client.client_id;
+  const grant = { grant_type: 'authorization_code', code, client_id: id, redirect_uri: p.redirectUrl };
+  assert.equal((await form(base, { ...grant, code_verifier: 'wrong' })).status, 400);
+  assert.equal((await form(base, { ...grant, code_verifier: p.kept.verifier })).status, 400, 'a code has one try');
+  const elsewhere = new URL(p.kept.url); elsewhere.searchParams.set('redirect_uri', 'https://example.invalid/cb');
+  const refused = await get(elsewhere);
+  assert.deepEqual([refused.status, refused.headers.get('location')], [400, null]);
+  assert.equal((await fetch(`${base}/oauth/register`, { method: 'POST', body: JSON.stringify({ redirect_uris: ['http://example.invalid/cb'] }) })).status, 400);
+
+  for (const shut of [() => revokeSignIns(db, 'seat'), () => db.prepare('DELETE FROM scoped_seats').run()]) {
+    const q = provider();
+    await auth(q, { serverUrl: `${base}/mcp`, authorizationCode: await signIn(db, base, q) });
+    const headers = { authorization: `Bearer ${q.kept.tokens.access_token}` };
+    assert.equal((await fetch(`${base}/v1/messages`, { headers })).status, 200);
+    shut();
+    assert.equal((await fetch(`${base}/v1/messages`, { headers })).status, 401);
+  }
+});
+
+test('without an address the hub serves no sign-in', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth-off-')), db = openDb(join(dir, 'mesh.db')), hub = serveHub({ db, repos: [] }, { port: 0 });
+  await listening(hub);
+  t.after(() => { hub.closeAllConnections(); hub.close(); db.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  const answer = await fetch(`http://127.0.0.1:${hub.address().port}/.well-known/oauth-authorization-server`);
+  assert.deepEqual([answer.status, answer.headers.get('www-authenticate')], [401, 'Bearer']);
+  assert.throws(() => serveHub({ db, repos: [] }, { port: 0, oauth_url: 'http://example.invalid' }), /https/);
+});

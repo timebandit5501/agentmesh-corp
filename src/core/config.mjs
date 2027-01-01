@@ -38,7 +38,7 @@ const schema = z.strictObject({ // Strict, so a misspelled "restricted" is an er
     names: z.array(z.strictObject({ path: z.string().min(1).transform(expand).refine(isAbsolute, 'must be a full path'), name: agentName })).default([]),
     harnesses: z.array(z.strictObject({ name: agentName, match: pattern, label: z.string().min(1).max(40).optional() })).max(50).default([]), ignore: z.array(name).default([]),
   }).prefault({}),
-  hub: z.strictObject({ host: z.string().default('127.0.0.1'), port: port.default(9100) }).prefault({}),
+  hub: z.strictObject({ host: z.string().default('127.0.0.1'), port: port.default(9100), oauth_url: z.url().optional() }).prefault({}),
   board: z.strictObject({ port: port.default(8787) }).prefault({}),
 });
 

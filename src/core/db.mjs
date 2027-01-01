@@ -103,6 +103,13 @@ export const MIGRATIONS = [`
 `, `
   -- Scoped seats, copied from config.local.yaml so the access filter can see them. Some version 10 databases already have the table.
   CREATE TABLE IF NOT EXISTS scoped_seats (agent TEXT PRIMARY KEY);
+`, `
+  -- Connector sign-in. Secrets are kept as hashes only.
+  CREATE TABLE oauth_clients (id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL);
+  CREATE TABLE oauth_requests (id_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
+    challenge TEXT NOT NULL, state TEXT NOT NULL, status TEXT NOT NULL, agent TEXT, code_hash TEXT, expires_at INTEGER NOT NULL);
+  CREATE TABLE oauth_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, grant_id TEXT NOT NULL, agent TEXT NOT NULL, client_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 `];
 
 const open = new WeakSet(); // Connections with a transaction in progress, so helpers can be called inside one.

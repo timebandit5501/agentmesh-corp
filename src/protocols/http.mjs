@@ -10,6 +10,7 @@ import { MeshError } from '../core/db.mjs';
 import { checkHeaders, checkJson, checkQuery, headerClaims, ownerClaims, refused } from '../core/refusals.mjs';
 import { agentCard, cancelTask, handleRpc, hubCard, readTask } from './a2a.mjs';
 import { meshServer } from './mcp.mjs';
+import { oauthAgent, oauthRoutes } from './oauth.mjs';
 import { rest } from './rest.mjs';
 import { corpOf } from '../core/corp.mjs';
 
@@ -76,8 +77,8 @@ export async function listening(server, asked = 0, tries = 20) {
 const SCOPED_ROUTES = [['POST', /^\/v1\/inbox$/], ['GET', /^\/v1\/messages$/], ['POST', /^\/v1\/messages$/], ['GET', /^\/v1\/items$/], ['GET', /^\/v1\/items\/\d+\/history$/], ['POST', /^\/v1\/items\/\d+\/status$/]];
 
 /** ctx: { db, repos, host? }. publicUrl is what other machines use to reach this hub, for the agent cards. */
-export function serveHub(ctx, { tokens = {}, host = '127.0.0.1', port = 9100, publicUrl } = {}) {
-  const identify = authenticator(tokens);
+export function serveHub(ctx, { tokens = {}, host = '127.0.0.1', port = 9100, publicUrl, oauth_url: oauthUrl } = {}) {
+  const identify = authenticator(tokens), oauth = oauthUrl ? oauthRoutes(ctx.db, oauthUrl) : null;
   const route = async (req, res, path, query, me) => {
     if (path === '/mcp') {
       if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST', 'x-agentmesh-agent': me }).end(); // Stateless: every request stands alone. "agentmesh join" reads whose token it has from this. Every MCP client tries it once, so it is not in the log.
@@ -104,9 +105,10 @@ export function serveHub(ctx, { tokens = {}, host = '127.0.0.1', port = 9100, pu
     let me;
     const refuse = (reason, claims) => refused(`the hub refused ${req.method} ${path.slice(0, 200)}${me ? ` from ${me}` : ''}`, reason, claims);
     try { // Nothing a request does may reject unhandled: that would stop the hub for every agent.
+      if (oauth && await oauth.handle(req, res, path, query)) return; // Sign-in routes need no token, and check what they are sent themselves.
       const open = path === '/.well-known/agent-card.json' && req.method === 'GET';
-      me = open ? undefined : identify(req.headers.authorization);
-      if (!me && !open) { refuse('It has no valid token', [...headerClaims(req), ...[...query].flatMap(([key, value]) => ownerClaims({ [key]: value }))]); return res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end(); }
+      me = open ? undefined : identify(req.headers.authorization) ?? (oauth ? oauthAgent(ctx.db, req.headers.authorization) : undefined);
+      if (!me && !open) { refuse('It has no valid token', [...headerClaims(req), ...[...query].flatMap(([key, value]) => ownerClaims({ [key]: value }))]); return res.writeHead(401, { 'WWW-Authenticate': oauth?.challenge ?? 'Bearer' }).end(); }
       checkHeaders(req);
       checkQuery(query);
       if (req.method !== 'POST') await checkNoBody(req);
