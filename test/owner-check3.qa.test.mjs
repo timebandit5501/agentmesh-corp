@@ -936,7 +936,7 @@ check('Board XSS | Chromium filters invalid names and escapes display labels', a
   // Ubuntu 23.10 and later do not let Chromium build its sandbox. The runners of CI are thrown away, and the page is our own, so it goes without one there.
   const sandbox = process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : [];
   const { stdout: dom } = await promisify(execFile)(browser, [
-    ...sandbox, '--headless', '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-background-mode',
+    ...sandbox, '--headless', '--use-mock-keychain', '--password-store=basic', '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-background-mode',
     '--disable-sync', '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
     `--user-data-dir=${join(c.home, 'browser')}`, '--virtual-time-budget=3000', '--dump-dom', c.page + '/',
   ], { windowsHide: true, timeout: 22_000, maxBuffer: 4_000_000 });
