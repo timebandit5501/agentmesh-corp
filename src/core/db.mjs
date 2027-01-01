@@ -98,9 +98,11 @@ export const MIGRATIONS = [`
   ALTER TABLE items ADD COLUMN verified_version INTEGER;
   ALTER TABLE items ADD COLUMN idempotency_key TEXT;
   ALTER TABLE items ADD COLUMN community TEXT;
-  CREATE TABLE scoped_seats (agent TEXT PRIMARY KEY); -- Copied from config.local.yaml, so the access filter can see it.
   CREATE UNIQUE INDEX items_once ON items(creator, idempotency_key) WHERE idempotency_key IS NOT NULL;
   CREATE TABLE item_approvals (item_id INTEGER NOT NULL REFERENCES items(id), version INTEGER NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (item_id, version, approver));
+`, `
+  -- Scoped seats, copied from config.local.yaml so the access filter can see them. Some version 10 databases already have the table.
+  CREATE TABLE IF NOT EXISTS scoped_seats (agent TEXT PRIMARY KEY);
 `];
 
 const open = new WeakSet(); // Connections with a transaction in progress, so helpers can be called inside one.

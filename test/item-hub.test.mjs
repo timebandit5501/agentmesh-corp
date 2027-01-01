@@ -110,7 +110,7 @@ test('the HTTP routes apply the same access rules to lists, history and changes'
 });
 
 test('an upgrade keeps a backup of the older database, and restoring it rolls back', t => {
-  const dir = dirOf(t), file = join(dir, 'mesh.db'), old = MIGRATIONS.length - 1;
+  const dir = dirOf(t), file = join(dir, 'mesh.db'), old = 9;
   const before = new DatabaseSync(file);
   for (const sql of MIGRATIONS.slice(0, old)) before.exec(sql);
   before.exec(`PRAGMA user_version = ${old}`);
@@ -161,7 +161,7 @@ test('the HTTP list filters by verified like the MCP tool', async t => {
 });
 
 test('an older backup is kept aside and a fresh one is taken at the next upgrade', t => {
-  const dir = dirOf(t), file = join(dir, 'mesh.db'), old = MIGRATIONS.length - 1, backup = `${file}.v${old}.bak`;
+  const dir = dirOf(t), file = join(dir, 'mesh.db'), old = 9, backup = `${file}.v${old}.bak`;
   const make = (path, title) => {
     const db = new DatabaseSync(path);
     for (const sql of MIGRATIONS.slice(0, old)) db.exec(sql);

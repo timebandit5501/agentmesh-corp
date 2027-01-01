@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { useCorp } from '../src/core/corp.mjs';
-import { openDb } from '../src/core/db.mjs';
+import { MIGRATIONS, openDb } from '../src/core/db.mjs';
+import { DatabaseSync } from '../src/core/sqlite.mjs';
 import { history, inbox, post } from '../src/core/forum.mjs';
 import { defineCommunity } from '../src/core/scopes.mjs';
 import { delegate } from '../src/core/tasks.mjs';
@@ -55,17 +56,18 @@ async function rig(t) {
   listen(t, hub);
   hubUrl = base(hub);
   for (const name of SEATS) await call(name, 'POST', '/v1/inbox', {});
-  return { db, call, replies, url: hubUrl };
+  return { db, call, replies, url: hubUrl, dbFile: join(dir, 'mesh.db'), waker };
 }
 
 test('each seat is woken, reads and posts; a seat nobody can wake fails', async t => {
-  const { db, url, replies } = await rig(t);
+  const { db, url, dbFile, replies } = await rig(t);
   const pump = setInterval(() => void flushWakes(db), 50);
   t.after(() => clearInterval(pump));
-  const results = await checkSeats({ url, token: token('prez'), seats: [...SEATS, 'mute'], community: 'room', waitMs: 5000, pollMs: 50 });
+  const results = await checkSeats({ url, dbFile, token: token('prez'), seats: [...SEATS, 'mute'], community: 'room', waitMs: 5000, pollMs: 50 });
   await Promise.all(replies);
   assert.deepEqual(results.map(r => [r.seat, r.pass]), [['lead-a', true], ['worker-a', true], ['seat', true], ['mute', false]]);
   assert.match(results[3].detail, /no wake queued/);
+  assert.ok(results.slice(0, 3).every(r => r.delivered && r.message && r.reply));
   assert.ok(!JSON.stringify(results).includes('token-'));
 });
 
@@ -95,4 +97,42 @@ test('a scoped seat cannot delegate, be delegated to, or use any other tool or r
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), ['forum_history', 'forum_inbox', 'forum_send', 'item_list', 'item_update']);
   const refused = await client.callTool({ name: 'task_delegate', arguments: { target: 'lead-a', prompt: 'x' } }).then(r => Boolean(r.isError), () => true);
   assert.ok(refused);
+});
+
+test('a seat that only polled does not pass when its wake push fails', async t => {
+  const { db, url, dbFile, call } = await rig(t);
+  const refusing = createServer((req, res) => req.resume().on('end', () => { res.statusCode = 500; res.end(); }));
+  await new Promise(done => refusing.listen(0, '127.0.0.1', done));
+  listen(t, refusing);
+  useCorp(db, { chain: CHAIN, wake: { 'lead-a': { url: base(refusing) }, 'worker-a': { url: 'http://127.0.0.1:9/unreachable' } } });
+  const pump = setInterval(() => void flushWakes(db), 20);
+  const poll = setInterval(() => void (async () => {
+    for (const name of ['lead-a', 'worker-a']) {
+      const { data } = await call(name, 'POST', '/v1/inbox', {});
+      for (const m of data.messages ?? []) if (m.to === name) await call(name, 'POST', '/v1/messages', { re: m.id, body: /accept-[0-9a-f-]+/.exec(m.body)[0] });
+    }
+  })().catch(() => {}), 20);
+  t.after(() => { clearInterval(pump); clearInterval(poll); });
+  const results = await checkSeats({ url, dbFile, token: token('prez'), seats: ['lead-a', 'worker-a'], community: 'room', waitMs: 3000, pollMs: 100 });
+  assert.deepEqual(results.map(r => r.pass), [false, false]);
+  for (const r of results) assert.match(r.detail, /wake (push failed|not delivered)/);
+  assert.ok(results.every(r => r.reply && !r.delivered), 'both did reply, by polling');
+});
+
+test('a version 10 database without the scoped table gets it, and the scope then works', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'v10-')), file = join(dir, 'mesh.db');
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const old = new DatabaseSync(file);
+  for (const sql of MIGRATIONS.slice(0, 10)) old.exec(sql);
+  old.exec('PRAGMA user_version = 10');
+  assert.equal(old.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'scoped_seats'").get().n, 0);
+  old.close();
+  const db = openDb(file);
+  t.after(() => db.close());
+  useCorp(db, { chain: CHAIN, scoped: ['seat'] });
+  defineCommunity(db, { name: 'room', members: ['prez', 'seat'] });
+  post(db, 'prez', { body: 'open talk' });
+  post(db, 'prez', { body: 'room talk', community: 'room' });
+  assert.deepEqual(history(db, 'seat').map(m => m.body), ['room talk']);
+  assert.equal(history(db, 'prez').length, 2);
 });
