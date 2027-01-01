@@ -361,6 +361,7 @@ const mcpInputs = {
   task_cancel: c => ({ task_id: c.task.task_id }),
   item_create: () => ({ title: BODY }),
   item_assign: () => ({ id: 1, assignee: AGENT }),
+  item_approve: () => ({ id: 1, version: 1 }),
   item_update: () => ({ id: 1, status: 'open' }),
   item_decide: () => ({ id: 1, decision: BODY }),
   item_flag_conflict: () => ({ id: 1, why: BODY }),

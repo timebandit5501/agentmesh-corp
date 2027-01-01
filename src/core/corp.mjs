@@ -21,11 +21,12 @@ const schema = z.strictObject({
   chain: z.array(z.array(name).min(1)).min(2),
   wake: z.record(name, z.strictObject({ url: z.url({ protocol: /^https?$/ }), secret: z.string().min(1).max(500).optional() })).default({}),
   wake_max_per_hour: z.number().int().min(1).max(1000).default(30),
+  scoped: z.array(name).default([]), // Seats that only read and update their own tasks in communities they are members of.
 });
 
 /** Builds the rules from a plain object. Throws a readable Error when the table is not a clean chain. */
 export function makeCorp(raw) {
-  const { chain, wake, wake_max_per_hour: wakeMax } = schema.parse(raw);
+  const { chain, wake, wake_max_per_hour: wakeMax, scoped } = schema.parse(raw);
   if (chain[0].length !== 1 || chain[0][0] !== OWNER) throw new Error(`config.local: the first rank must be exactly [${OWNER}]`);
   if (chain[1].length !== 1) throw new Error('config.local: the second rank must be exactly one agent, the President');
   const rank = new Map([[OWNER, 0]]);
@@ -35,9 +36,11 @@ export function makeCorp(raw) {
     rank.set(agent, index + 1);
   }));
   for (const agent of Object.keys(wake)) if (!rank.has(agent) || agent === OWNER) throw new Error(`config.local: wake.${agent} is not an agent in the chain`);
+  for (const agent of scoped) if (!rank.has(agent) || rank.get(agent) < 2) throw new Error(`config.local: scoped "${agent}" must be an agent below the President`);
   const president = chain[1][0], depth = chain.length;
   const rankOf = who => who === SYSTEM ? 0 : rank.get(who) ?? depth; // An agent that is not in the table sits below everyone.
   return {
+    isScoped: who => scoped.includes(who),
     president, wake: new Map(Object.entries(wake)), wakeMax, known: name => rank.has(name),
     rank: rankOf,
     /** Strictly above: nobody gives work to their own rank or to a superior. */
@@ -49,6 +52,13 @@ export function makeCorp(raw) {
   };
 }
 
+/** Rules are not switched on over unfinished tasks that they would leave impossible to finish. */
+const assertBindings = (db, corp) => {
+  const open = db.prepare("SELECT id, verifier FROM items WHERE verifier IS NOT NULL AND status IN ('open', 'in_progress', 'blocked', 'done') AND verified_version IS NOT version").all();
+  const stuck = open.find(item => corp.isScoped(item.verifier));
+  if (stuck) throw new Error(`config.local: "${stuck.verifier}" cannot be scoped while it verifies unfinished item #${stuck.id}`);
+};
+
 const loaded = new WeakMap();
 /** The rules for this database, or null when the corp tweaks are off. Read once per connection; restart to change them. */
 export function corpOf(db) {
@@ -58,14 +68,19 @@ export function corpOf(db) {
   if (file) {
     const path = join(dirname(file), 'config.local.yaml');
     if (existsSync(path)) {
-      try { corp = makeCorp(parse(readFileSync(path, 'utf8'))); } catch (error) { throw new Error(`${path}: ${error.message}`); } // A broken table must not mean "no rules".
+      try { corp = makeCorp(parse(readFileSync(path, 'utf8'))); assertBindings(db, corp); } catch (error) { throw new Error(`${path}: ${error.message}`); } // A broken table must not mean "no rules".
     }
   }
   loaded.set(db, corp);
   return corp;
 }
 /** For tests and for code that already holds the rules. */
-export const useCorp = (db, corp) => { loaded.set(db, corp ? (corp.canAssign ? corp : makeCorp(corp)) : null); return corpOf(db); };
+export const useCorp = (db, corp) => {
+  const rules = corp ? (corp.canAssign ? corp : makeCorp(corp)) : null;
+  if (rules) assertBindings(db, rules);
+  loaded.set(db, rules);
+  return rules;
+};
 
 /** Throws unless `me` outranks `target`. No-op when the corp tweaks are off. */
 export function assertCanAssign(db, me, target) {
