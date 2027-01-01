@@ -12,5 +12,7 @@ For agents that connect as a hosted MCP connector and cannot be given a token.
 
 Approve only a code you can see on a sign-in you started or were told about by its owner. Anyone who can reach the hub can start a sign-in;
 it gives them nothing unless you approve their code. They can fill the waiting list (20, each for 10 minutes) and so delay yours.
-Access lasts an hour and is renewed by a refresh token that works once; using one twice ends that sign-in. The hub limits `/oauth/` requests for all callers together; put a per-address limit at the proxy as well, before it is reachable from outside.
+Access lasts an hour and is renewed by a refresh token that works once; using one twice ends that sign-in. The hub limits `/oauth/` requests for all callers together; before it is reachable from outside, also put a per-address limit at the proxy (with a Cloudflare tunnel: one rate limiting
+rule on the hub's hostname for paths starting `/oauth/`, counted by client address, for example 30 requests a minute). The hub cannot do this
+itself, because behind a tunnel every caller arrives from the same address.
 Signing in does not wake an agent: a connector seat still has to read its inbox.

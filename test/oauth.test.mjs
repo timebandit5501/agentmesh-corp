@@ -1,7 +1,7 @@
 // Connector sign-in, driven by the MCP SDK's own OAuth client, with made-up seats.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +40,7 @@ async function signIn(db, base, p, agent = 'seat') {
   assert.equal(await auth(p, { serverUrl: `${base}/mcp` }), 'REDIRECT');
   const waiting = (await get(p.kept.url)).headers.get('location');
   const code = /letter-spacing:.1em">(\w{8})</.exec(await (await get(waiting)).text())[1];
-  assert.deepEqual(pendingSignIns(db).map(r => [r.code, r.client]), [[code, 'test connector']]);
+  assert.ok(pendingSignIns(db).some(r => r.code === code && r.client === 'test connector'));
   assert.throws(() => approveSignIn(db, { code, agent: 'lead-a', redirectUri: CALLBACK }), /not a scoped seat/);
   assert.throws(() => approveSignIn(db, { code, agent: 'seat', redirectUri: 'http://127.0.0.1:1/other' }), /would be sent to/);
   approveSignIn(db, { code, agent, redirectUri: CALLBACK });
@@ -136,4 +136,39 @@ test('long, unsafe and too many requests are refused', async t => {
   const statuses = [];
   for (let i = 0; i < 12; i++) statuses.push((await register({ redirect_uris: ['https://example.invalid/cb'] })).status);
   assert.equal(statuses.at(-1), 429);
+});
+
+test('a seat removed from the settings file is refused by the first request after a restart, and stays dead if added back', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth-cfg-')), file = join(dir, 'mesh.db');
+  const settings = scoped => writeFileSync(join(dir, 'config.local.yaml'), JSON.stringify({ chain: CHAIN, scoped }));
+  let db, hub, base;
+  const stop = async () => { hub.closeAllConnections(); await new Promise(done => hub.close(done)); db.close(); };
+  const start = async () => { // A new port each time, so no request reuses a connection to the stopped hub.
+    const port = await freePort(); base = `http://127.0.0.1:${port}`; db = openDb(file); hub = serveHub({ db, repos: [] }, { port, oauth_url: base }); await listening(hub, port); };
+  t.after(async () => { await stop(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+
+  settings(['seat']);
+  await start();
+  const p = provider();
+  await auth(p, { serverUrl: `${base}/mcp`, authorizationCode: await signIn(db, base, p) });
+  const pending = provider(), code = await signIn(db, base, pending);
+  const waiting = provider();
+  await auth(waiting, { serverUrl: `${base}/mcp` });
+  const unapproved = /letter-spacing:.1em">(\w{8})</.exec(await (await get((await get(waiting.kept.url)).headers.get('location'))).text())[1];
+  const headers = { authorization: `Bearer ${p.kept.tokens.access_token}` };
+  const dead = async () => {
+    assert.equal((await fetch(`${base}/v1/messages`, { headers, signal: AbortSignal.timeout(5000) })).status, 401);
+    assert.equal((await fetch(`${base}/mcp`, { method: 'POST', headers })).status, 401);
+    assert.equal((await form(base, { grant_type: 'refresh_token', refresh_token: p.kept.tokens.refresh_token, client_id: p.kept.client.client_id })).status, 400);
+    assert.equal((await form(base, { grant_type: 'authorization_code', code, client_id: pending.kept.client.client_id, redirect_uri: CALLBACK, code_verifier: pending.kept.verifier })).status, 400);
+  };
+
+  await stop(); settings([]); await start();
+  assert.throws(() => approveSignIn(db, { code: unapproved, agent: 'seat', redirectUri: CALLBACK }), /not a scoped seat/);
+  await dead();
+  await stop(); settings(['seat']); await start();
+  await dead();
+  const fresh = provider();
+  await auth(fresh, { serverUrl: `${base}/mcp`, authorizationCode: await signIn(db, base, fresh) });
+  assert.equal((await fetch(`${base}/v1/messages`, { headers: { authorization: `Bearer ${fresh.kept.tokens.access_token}` } })).status, 200);
 });

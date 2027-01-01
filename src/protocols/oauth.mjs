@@ -2,6 +2,7 @@
 // Nobody types or sees a token or password. The sign-in page shows a short code, and a person with the hub's database approves that
 // code for one scoped seat (scripts/oauth-seats.mjs). On only when the hub is configured with its public address (hub.oauth_url).
 import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { corpOf } from '../core/corp.mjs';
 import { MeshError, tx } from '../core/db.mjs';
 
 const MINUTE = 60_000, ACCESS = 60 * MINUTE, REFRESH = 30 * 24 * 60 * MINUTE, PENDING = 10 * MINUTE, CODE = MINUTE;
@@ -19,6 +20,7 @@ const secure = url => url.protocol === 'https:' || (url.protocol === 'http:' && 
 export function oauthAgent(db, header) {
   const token = /^Bearer\s+(amo_[\w-]{43})$/i.exec(header ?? '')?.[1];
   if (!token) return undefined;
+  corpOf(db); // The current settings first: a seat taken out of them is gone before it is looked up.
   return db.prepare(`SELECT t.agent FROM oauth_tokens t JOIN scoped_seats s ON s.agent = t.agent
     WHERE t.hash = ? AND t.kind = 'access' AND t.expires_at > ?`).get(hash(token), Date.now())?.agent;
 }
@@ -28,6 +30,7 @@ export const pendingSignIns = db => db.prepare(`SELECT r.user_code AS code, c.na
 
 /** The operator's yes. They name the seat and the exact callback address of the provider they trust. The client's name is whatever it called itself. */
 export function approveSignIn(db, { code, agent, redirectUri }) {
+  corpOf(db);
   return tx(db, () => {
     const request = db.prepare("SELECT * FROM oauth_requests WHERE user_code = ? AND status = 'pending' AND expires_at > ?").get(String(code).toUpperCase(), Date.now());
     if (!request) throw new MeshError('not_found', 'No sign-in is waiting with that code; it may have expired');
@@ -141,6 +144,7 @@ export function oauthRoutes(db, publicUrl) {
         const request = db.prepare("SELECT * FROM oauth_requests WHERE code_hash = ? AND status = 'issued'").get(hash(form.get('code') ?? ''));
         if (!request) return refused('Unknown, used or expired code');
         db.prepare('DELETE FROM oauth_requests WHERE id_hash = ?').run(request.id_hash); // One try, right or wrong.
+        if (!db.prepare('SELECT 1 FROM scoped_seats WHERE agent = ?').get(request.agent)) return refused('The seat is no longer scoped');
         const verifier = form.get('code_verifier') ?? '';
         const proof = /^[A-Za-z0-9._~-]{43,128}$/.test(verifier) && createHash('sha256').update(verifier).digest('base64url');
         if (request.client_id !== client || request.redirect_uri !== form.get('redirect_uri') || request.challenge !== proof) return refused('The code does not belong to this request');
@@ -169,6 +173,7 @@ export function oauthRoutes(db, publicUrl) {
   return {
     challenge: `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
     async handle(req, res, path, query) {
+      if (path.startsWith('/oauth/')) corpOf(db);
       const kind = /^\/oauth\/(register|authorize|token)$/.exec(path)?.[1];
       if (kind && tooMany(kind)) { error(res, 'temporarily_unavailable', 'Too many requests; wait a minute', 429); return true; }
       if (kind === 'authorize' && String(query).length > 2000) { error(res, 'invalid_request', 'The request is too long', 414); return true; }

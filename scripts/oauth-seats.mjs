@@ -6,6 +6,7 @@
 // Approve only a code that you can see on the screen of a sign-in you know about.
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import { corpOf } from '../src/core/corp.mjs';
 import { openDb } from '../src/core/db.mjs';
 import { approveSignIn, pendingSignIns, revokeSignIns } from '../src/protocols/oauth.mjs';
 
@@ -17,6 +18,7 @@ if (!ready) {
 }
 const db = openDb(values.db);
 try {
+  corpOf(db); // The settings beside the database, as they are now.
   if (command === 'list') {
     for (const r of pendingSignIns(db)) console.log(`${r.code}  from "${r.client}"  client ${r.client_id}  sends to ${r.redirect_uri}  until ${new Date(r.expires_at).toISOString()}`);
   } else if (command === 'approve') {
