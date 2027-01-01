@@ -11,13 +11,15 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { useCorp } from '../src/core/corp.mjs';
 import { openDb } from '../src/core/db.mjs';
 import { listening, serveHub } from '../src/protocols/http.mjs';
+import { defineCommunity } from '../src/core/scopes.mjs';
 import { approveSignIn, pendingSignIns, revokeSignIns } from '../src/protocols/oauth.mjs';
 
-const CHAIN = [['owner'], ['prez'], ['lead-a'], ['seat']];
+const CHAIN = [['owner'], ['prez'], ['lead-a'], ['seat', 'seat-b']];
+const CALLBACK = 'http://127.0.0.1:1/callback';
 const freePort = () => new Promise(done => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); });
 async function rig(t) {
   const dir = mkdtempSync(join(tmpdir(), 'oauth-')), db = openDb(join(dir, 'mesh.db'));
-  useCorp(db, { chain: CHAIN, scoped: ['seat'] });
+  useCorp(db, { chain: CHAIN, scoped: ['seat', 'seat-b'] });
   const port = await freePort(), base = `http://127.0.0.1:${port}`;
   const hub = serveHub({ db, repos: [] }, { port, oauth_url: base });
   await listening(hub, port);
@@ -34,14 +36,14 @@ const get = url => fetch(url, { redirect: 'manual' });
 const form = (base, fields) => fetch(`${base}/oauth/token`, { method: 'POST', body: new URLSearchParams(fields) });
 
 /** Goes from nothing to tokens, the way a connector does, with the operator approving in the middle. */
-async function signIn(db, base, p) {
+async function signIn(db, base, p, agent = 'seat') {
   assert.equal(await auth(p, { serverUrl: `${base}/mcp` }), 'REDIRECT');
   const waiting = (await get(p.kept.url)).headers.get('location');
   const code = /letter-spacing:.1em">(\w{8})</.exec(await (await get(waiting)).text())[1];
   assert.deepEqual(pendingSignIns(db).map(r => [r.code, r.client]), [[code, 'test connector']]);
-  assert.throws(() => approveSignIn(db, { code, agent: 'lead-a', redirectHost: '127.0.0.1:1' }), /not a scoped seat/);
-  assert.throws(() => approveSignIn(db, { code, agent: 'seat', redirectHost: 'claude.ai' }), /would be sent to/);
-  approveSignIn(db, { code, agent: 'seat', redirectHost: '127.0.0.1:1' });
+  assert.throws(() => approveSignIn(db, { code, agent: 'lead-a', redirectUri: CALLBACK }), /not a scoped seat/);
+  assert.throws(() => approveSignIn(db, { code, agent: 'seat', redirectUri: 'http://127.0.0.1:1/other' }), /would be sent to/);
+  approveSignIn(db, { code, agent, redirectUri: CALLBACK });
   const back = new URL((await get(waiting)).headers.get('location'));
   assert.equal(back.searchParams.get('state'), 'st-1');
   assert.equal((await get(waiting)).status, 400, 'the code is handed out once');
@@ -81,7 +83,7 @@ test('a wrong verifier, an unknown redirect, revocation and losing the scope all
   assert.deepEqual([refused.status, refused.headers.get('location')], [400, null]);
   assert.equal((await fetch(`${base}/oauth/register`, { method: 'POST', body: JSON.stringify({ redirect_uris: ['http://example.invalid/cb'] }) })).status, 400);
 
-  for (const shut of [() => revokeSignIns(db, 'seat'), () => db.prepare('DELETE FROM scoped_seats').run()]) {
+  for (const shut of [() => revokeSignIns(db, 'seat'), () => useCorp(db, { chain: CHAIN, scoped: ['seat-b'] })]) {
     const q = provider();
     await auth(q, { serverUrl: `${base}/mcp`, authorizationCode: await signIn(db, base, q) });
     const headers = { authorization: `Bearer ${q.kept.tokens.access_token}` };
@@ -98,4 +100,40 @@ test('without an address the hub serves no sign-in', async t => {
   const answer = await fetch(`http://127.0.0.1:${hub.address().port}/.well-known/oauth-authorization-server`);
   assert.deepEqual([answer.status, answer.headers.get('www-authenticate')], [401, 'Bearer']);
   assert.throws(() => serveHub({ db, repos: [] }, { port: 0, oauth_url: 'http://example.invalid' }), /https/);
+});
+
+test('removing a seat ends its sign-ins for good, and one seat cannot reach the other community', async t => {
+  const { db, base } = await rig(t);
+  defineCommunity(db, { name: 'room-a', members: ['seat'] });
+  defineCommunity(db, { name: 'room-b', members: ['seat-b'] });
+  const connect = async agent => {
+    const p = provider();
+    await auth(p, { serverUrl: `${base}/mcp`, authorizationCode: await signIn(db, base, p, agent) });
+    return p;
+  };
+  const call = (p, method, body) => fetch(`${base}/v1/messages`, { method, headers: { authorization: `Bearer ${p.kept.tokens.access_token}` }, body: body && JSON.stringify(body) });
+  const a = await connect('seat'), b = await connect('seat-b');
+  assert.equal((await call(b, 'POST', { community: 'room-b', body: 'for b only' })).status, 201);
+  assert.ok(!(await (await call(a, 'GET')).text()).includes('for b only'));
+  assert.equal((await call(a, 'POST', { community: 'room-b', body: 'intrude' })).status, 404, 'the other community does not exist for this seat');
+
+  const pending = provider(), code = await signIn(db, base, pending);
+  useCorp(db, { chain: CHAIN, scoped: ['seat-b'] });
+  useCorp(db, { chain: CHAIN, scoped: ['seat', 'seat-b'] });
+  assert.equal((await call(a, 'GET')).status, 401, 'the old access token stays dead');
+  assert.equal((await form(base, { grant_type: 'refresh_token', refresh_token: a.kept.tokens.refresh_token, client_id: a.kept.client.client_id })).status, 400);
+  assert.equal((await form(base, { grant_type: 'authorization_code', code, client_id: pending.kept.client.client_id, redirect_uri: CALLBACK, code_verifier: pending.kept.verifier })).status, 400);
+  assert.equal((await call(b, 'GET')).status, 200, 'a seat that stayed keeps its sign-in');
+  assert.equal((await call(await connect('seat'), 'GET')).status, 200, 'a fresh approval works');
+});
+
+test('long, unsafe and too many requests are refused', async t => {
+  const { base } = await rig(t);
+  const register = body => fetch(`${base}/oauth/register`, { method: 'POST', body: JSON.stringify(body) });
+  assert.equal((await register({ redirect_uris: ['https://user:pw@example.invalid/cb'] })).status, 400);
+  assert.equal((await register({ redirect_uris: ['https://example.invalid/cb'], client_name: 'x'.repeat(9000) })).status, 413);
+  assert.equal((await get(`${base}/oauth/authorize?state=${'x'.repeat(2100)}`)).status, 414);
+  const statuses = [];
+  for (let i = 0; i < 12; i++) statuses.push((await register({ redirect_uris: ['https://example.invalid/cb'] })).status);
+  assert.equal(statuses.at(-1), 429);
 });

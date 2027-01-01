@@ -110,6 +110,11 @@ export const MIGRATIONS = [`
     challenge TEXT NOT NULL, state TEXT NOT NULL, status TEXT NOT NULL, agent TEXT, code_hash TEXT, expires_at INTEGER NOT NULL);
   CREATE TABLE oauth_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, grant_id TEXT NOT NULL, agent TEXT NOT NULL, client_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+  -- A seat that stops being scoped loses every sign-in for good, so adding it again brings nothing back.
+  CREATE TRIGGER oauth_seat_removed AFTER DELETE ON scoped_seats BEGIN
+    DELETE FROM oauth_tokens WHERE agent = OLD.agent;
+    DELETE FROM oauth_requests WHERE agent = OLD.agent;
+  END;
 `];
 
 const open = new WeakSet(); // Connections with a transaction in progress, so helpers can be called inside one.

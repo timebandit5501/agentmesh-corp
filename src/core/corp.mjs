@@ -63,8 +63,9 @@ const assertBindings = (db, corp) => {
 const syncScoped = (db, corp) => {
   const want = [...(corp?.scoped ?? [])].sort().join(), have = db.prepare('SELECT agent FROM scoped_seats ORDER BY agent').all().map(row => row.agent).join();
   if (want === have) return;
-  tx(db, () => {
-    db.prepare('DELETE FROM scoped_seats').run();
+  tx(db, () => { // Only seats that really left are deleted: deleting one ends its connector sign-ins.
+    const out = db.prepare('DELETE FROM scoped_seats WHERE agent = ?');
+    for (const { agent } of db.prepare('SELECT agent FROM scoped_seats').all()) if (!corp?.scoped.includes(agent)) out.run(agent);
     for (const agent of corp?.scoped ?? []) db.prepare('INSERT OR IGNORE INTO scoped_seats (agent) VALUES (?)').run(agent);
   });
 };

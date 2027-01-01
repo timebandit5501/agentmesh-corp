@@ -7,6 +7,7 @@ import { MeshError, tx } from '../core/db.mjs';
 const MINUTE = 60_000, ACCESS = 60 * MINUTE, REFRESH = 30 * 24 * 60 * MINUTE, PENDING = 10 * MINUTE, CODE = MINUTE;
 const MAX_CLIENTS = 100, MAX_PENDING = 20, MAX_BODY = 8192;
 const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]'];
+const LIMITS = { register: 10, authorize: 20, token: 60 }; // Per minute, for everybody together: behind a proxy all callers look alike.
 const ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ23456789'; // No vowels, and nothing that reads like something else.
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -22,19 +23,18 @@ export function oauthAgent(db, header) {
     WHERE t.hash = ? AND t.kind = 'access' AND t.expires_at > ?`).get(hash(token), Date.now())?.agent;
 }
 
-export const pendingSignIns = db => db.prepare(`SELECT r.user_code AS code, c.name AS client, r.redirect_uri, r.expires_at FROM oauth_requests r
+export const pendingSignIns = db => db.prepare(`SELECT r.user_code AS code, c.name AS client, r.client_id, r.redirect_uri, r.expires_at FROM oauth_requests r
   JOIN oauth_clients c ON c.id = r.client_id WHERE r.status = 'pending' AND r.expires_at > ? ORDER BY r.expires_at`).all(Date.now()).map(r => ({ ...r }));
 
-/** The operator's yes. They name the seat, and the host the sign-in will be sent to, so a stranger's request cannot slip through. */
-export function approveSignIn(db, { code, agent, redirectHost }) {
+/** The operator's yes. They name the seat and the exact callback address of the provider they trust. The client's name is whatever it called itself. */
+export function approveSignIn(db, { code, agent, redirectUri }) {
   return tx(db, () => {
     const request = db.prepare("SELECT * FROM oauth_requests WHERE user_code = ? AND status = 'pending' AND expires_at > ?").get(String(code).toUpperCase(), Date.now());
     if (!request) throw new MeshError('not_found', 'No sign-in is waiting with that code; it may have expired');
     if (!db.prepare('SELECT 1 FROM scoped_seats WHERE agent = ?').get(agent)) throw new MeshError('forbidden', `"${agent}" is not a scoped seat`);
-    const host = new URL(request.redirect_uri).host;
-    if (host !== redirectHost) throw new MeshError('forbidden', `This sign-in would be sent to ${host}, not ${redirectHost}`);
+    if (request.redirect_uri !== redirectUri) throw new MeshError('forbidden', `This sign-in would be sent to ${request.redirect_uri}, not ${redirectUri}`);
     db.prepare("UPDATE oauth_requests SET status = 'approved', agent = ? WHERE id_hash = ?").run(agent, request.id_hash);
-    return { agent, host };
+    return { agent, redirectUri };
   });
 }
 
@@ -44,11 +44,12 @@ export const revokeSignIns = (db, agent) => tx(db, () => {
   return Number(db.prepare('DELETE FROM oauth_tokens WHERE agent = ?').run(agent).changes);
 });
 
+/** The request body, or null when it is too long. */
 const read = req => new Promise((done, fail) => {
   const chunks = [];
   let size = 0;
   req.on('data', chunk => { size += chunk.length; if (size <= MAX_BODY) chunks.push(chunk); })
-    .on('end', () => done(size > MAX_BODY ? '' : Buffer.concat(chunks).toString('utf8')))
+    .on('end', () => done(size > MAX_BODY ? null : Buffer.concat(chunks).toString('utf8')))
     .on('error', fail);
 });
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
@@ -69,10 +70,12 @@ export function oauthRoutes(db, publicUrl) {
   const sweep = () => { const now = Date.now(); db.prepare('DELETE FROM oauth_requests WHERE expires_at <= ?').run(now); db.prepare('DELETE FROM oauth_tokens WHERE expires_at <= ?').run(now); };
 
   const register = async (req, res) => {
+    const raw = await read(req);
+    if (raw === null) return error(res, 'invalid_client_metadata', 'The body is too long', 413);
     let body;
-    try { body = JSON.parse(await read(req)); } catch { return error(res, 'invalid_client_metadata', 'The body is not JSON'); }
+    try { body = JSON.parse(raw); } catch { return error(res, 'invalid_client_metadata', 'The body is not JSON'); }
     const uris = body?.redirect_uris;
-    const fine = uri => { try { const u = new URL(uri); return secure(u) && !u.hash; } catch { return false; } };
+    const fine = uri => { try { const u = new URL(uri); return secure(u) && !u.hash && !u.username && !u.password; } catch { return false; } };
     if (!Array.isArray(uris) || !uris.length || uris.length > 5 || !uris.every(u => typeof u === 'string' && u.length <= 500 && fine(u))) return error(res, 'invalid_redirect_uri', 'Give one to five https redirect addresses');
     const id = secret('amc_'), name = String(body.client_name ?? 'unnamed').replace(/[^\x20-\x7e]/g, '?').slice(0, 60);
     const added = tx(db, () => {
@@ -128,7 +131,9 @@ export function oauthRoutes(db, publicUrl) {
     return [200, { access_token: access, token_type: 'Bearer', expires_in: ACCESS / 1000, refresh_token: refresh }];
   };
   const token = async (req, res) => {
-    const form = new URLSearchParams(await read(req)), type = form.get('grant_type'), client = form.get('client_id') ?? '';
+    const raw = await read(req);
+    if (raw === null) return error(res, 'invalid_request', 'The body is too long', 413);
+    const form = new URLSearchParams(raw), type = form.get('grant_type'), client = form.get('client_id') ?? '';
     const refused = why => [400, { error: 'invalid_grant', error_description: why }];
     const [status, data] = tx(db, () => {
       sweep();
@@ -136,7 +141,8 @@ export function oauthRoutes(db, publicUrl) {
         const request = db.prepare("SELECT * FROM oauth_requests WHERE code_hash = ? AND status = 'issued'").get(hash(form.get('code') ?? ''));
         if (!request) return refused('Unknown, used or expired code');
         db.prepare('DELETE FROM oauth_requests WHERE id_hash = ?').run(request.id_hash); // One try, right or wrong.
-        const proof = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url');
+        const verifier = form.get('code_verifier') ?? '';
+        const proof = /^[A-Za-z0-9._~-]{43,128}$/.test(verifier) && createHash('sha256').update(verifier).digest('base64url');
         if (request.client_id !== client || request.redirect_uri !== form.get('redirect_uri') || request.challenge !== proof) return refused('The code does not belong to this request');
         return issue(res, request.agent, client, secret(''));
       }
@@ -153,9 +159,19 @@ export function oauthRoutes(db, publicUrl) {
     return json(res, status, data);
   };
 
+  const windows = new Map();
+  const tooMany = kind => {
+    const now = Date.now(), at = windows.get(kind);
+    if (!at || now - at.since >= MINUTE) { windows.set(kind, { since: now, n: 1 }); return false; }
+    return ++at.n > LIMITS[kind];
+  };
+
   return {
     challenge: `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
     async handle(req, res, path, query) {
+      const kind = /^\/oauth\/(register|authorize|token)$/.exec(path)?.[1];
+      if (kind && tooMany(kind)) { error(res, 'temporarily_unavailable', 'Too many requests; wait a minute', 429); return true; }
+      if (kind === 'authorize' && String(query).length > 2000) { error(res, 'invalid_request', 'The request is too long', 414); return true; }
       if (req.method === 'GET' && (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp')) json(res, 200, resourceMetadata);
       else if (req.method === 'GET' && path === '/.well-known/oauth-authorization-server') json(res, 200, serverMetadata);
       else if (req.method === 'POST' && path === '/oauth/register') await register(req, res);
