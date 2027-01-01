@@ -8,10 +8,12 @@
 //
 // map.json is the one import-hub-items.mjs takes. Every Hub room needs a restricted community of its own, set up with exactly the listed members, and
 // holding no other messages. Members must match who could read the room on the Hub; only the importer may be a member without a Hub identity.
+// Every Hub identity that could read a room needs a mapped seat in it; revoke it on the Hub first if it should not have one. The owner's read mark moves past
+// the history too; the hub's own name reads no mail. --id-map needs --apply, and an existing file is accepted only when it already holds exactly those ids.
 // Message ids change, because ids here are global and Hub ids are per room. The @name mentions stay in the text; the Hub's separate mention feed is
-// checked against the messages but not copied, and nothing is marked as approved by the human.
+// not copied (each entry is only checked for its room, message, author and text, not against the message's own mention list or time), and nothing is marked as approved by the human.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { canonical, openTarget } from './import-hub-items.mjs';
@@ -124,7 +126,7 @@ export function planHistory(source, map) {
   once(Object.values(map.rooms ?? {}).map(r => r?.community), 'rooms');
   const hubIdOf = new Map(Object.entries(map.agents ?? {}).map(([hubId, name]) => [name, hubId]));
   const catalog = new Map(source.agents.map(a => [a.id, a]));
-  const rooms = [], unmappedReaders = new Set();
+  const rooms = [];
   for (const room of source.rooms) {
     const target = map.rooms?.[room];
     if (!target?.community || !Array.isArray(target.members)) { problems.add(`no community and members mapped for room "${room}"`); continue; }
@@ -137,7 +139,7 @@ export function planHistory(source, map) {
     for (const a of source.agents) {
       if (!reads(a)) continue;
       const name = map.agents?.[a.id];
-      if (!name) unmappedReaders.add(a.id);
+      if (!name) problems.add(`${a.id} could read room "${room}" on the Hub and has no mapped seat`);
       else if (!target.members.includes(name)) problems.add(`"${name}" could read room "${room}" on the Hub and is not a member`);
     }
     rooms.push({ room, community: target.community, members: target.members, rows: source.messages.get(room) });
@@ -154,19 +156,19 @@ export function planHistory(source, map) {
     position.set(`${room}\n${row.id}`, planned.length);
     planned.push({ room, source: row.id, community, sender: map.agents[row.agent_id], at: row.created_at, body: row.text, re: row.reply_to === null ? null : position.get(`${room}\n${row.reply_to}`) });
   }
-  return { planned, rooms, unmappedReaders: unmappedReaders.size, mentions: source.mentions };
+  return { planned, rooms, mentions: source.mentions };
 }
 
 /** Writes the history in one transaction, reads it back, and refuses to keep anything that differs from the plan. */
-export function importHistory(db, { planned, rooms, unmappedReaders, mentions }, { apply = false } = {}) {
+export function importHistory(db, { planned, rooms, mentions }, { apply = false } = {}) {
   const shape = m => ({ community: m.community, sender: m.sender, at: m.at, body: m.body, re: m.re });
-  const report = { rooms: rooms.length, messages: planned.length, mentions_checked_not_copied: mentions, hub_readers_without_a_seat_here: unmappedReaders, source_digest: digest(planned.map(shape)) };
+  const report = { rooms: rooms.length, messages: planned.length, mentions_checked_not_copied: mentions, source_digest: digest(planned.map(shape)) };
   const communities = rooms.map(r => r.community), marks = communities.map(() => '?').join();
   const here = () => communities.length ? db.prepare(`SELECT * FROM messages WHERE community IN (${marks}) ORDER BY id`).all(...communities) : [];
   const readBack = rows => {
     const index = new Map(rows.map((r, i) => [r.id, i]));
     return rows.map((r, i) => ({ community: r.community, sender: r.sender, at: r.at, body: r.body, re: r.re === null ? null : index.get(r.re),
-      clean: r.recipient === null && r.title === null && r.approved_by_ryan === 0 && r.trust_level === 'peer_agent' && r.thread === (r.re === null ? r.id : rows[index.get(r.re)]?.thread), i }));
+      clean: r.recipient === null && r.title === null && r.pinned === 0 && r.hops === 0 && r.approved_by_ryan === 0 && r.trust_level === 'peer_agent' && r.thread === (r.re === null ? r.id : rows[index.get(r.re)]?.thread), i }));
   };
   const same = rows => {
     const back = readBack(rows);
@@ -183,7 +185,8 @@ export function importHistory(db, { planned, rooms, unmappedReaders, mentions },
     }
     need(!problems.size, `not importable:\n  ${[...problems].join('\n  ')}`);
   };
-  const members = [...new Set(rooms.flatMap(r => r.members))];
+  // The owner is seated in every restricted community and has a read mark like anybody else.
+  const members = [...new Set([...rooms.flatMap(r => r.members), OWNER])];
   // Moving the read mark past the history must not swallow mail that somebody has not read yet.
   const checkUnread = () => {
     const unread = db.prepare(`SELECT count(*) AS n FROM messages WHERE id > COALESCE((SELECT seen FROM agents WHERE name = :me), COALESCE((SELECT min(id) - 1 FROM messages WHERE recipient = :me), (SELECT max(id) FROM messages), 0))
@@ -195,6 +198,8 @@ export function importHistory(db, { planned, rooms, unmappedReaders, mentions },
     const rows = here();
     if (!rows.length) return false;
     need(same(rows), 'these communities already hold messages that differ from the source; import into empty communities');
+    const woken = db.prepare('SELECT 1 FROM wake_deliveries WHERE message_id = ?');
+    need(!rows.some(r => woken.get(r.id)), 'messages already in these communities have wake-ups attached, so they were not imported; import into empty communities');
     return true;
   };
   const write = () => {
@@ -219,7 +224,8 @@ export function importHistory(db, { planned, rooms, unmappedReaders, mentions },
   const ids = rows => planned.map((m, i) => [m.room, m.source, rows[i].id]);
   if (apply) return { applied: true, ...tx(db, write) };
   checkTarget();
-  if (!existing()) checkUnread();
+  if (existing()) return { applied: false, ...report, ids: ids(here()) };
+  checkUnread();
   return { applied: false, ...report };
 }
 
@@ -231,16 +237,30 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.exit(2);
   }
   try {
+    const idMap = values['id-map'];
+    need(!idMap || values.apply, '--id-map needs --apply');
     const raw = readFileSync(values.bundle), mapRaw = readFileSync(values.map);
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
     // Applying writes exactly the files that were reviewed, and this is checked before the database is opened.
     if (values.apply) need(values['bundle-sha256'] === sha(raw) && values['map-sha256'] === sha(mapRaw), '--apply needs --bundle-sha256 and --map-sha256 matching these files; run without --apply, review, then pass the printed values');
     const plan = planHistory(verifyRooms(JSON.parse(raw), { key, principal: values.principal, keyId: values['key-id'] }), JSON.parse(mapRaw));
+    // A bad id-map path must stop the run before anything is written to the database.
+    const there = Boolean(idMap) && existsSync(idMap);
+    if (there) {
+      const look = openTarget(values.db, false);
+      try {
+        const { ids } = importHistory(look, plan);
+        need(ids && readFileSync(idMap, 'utf8') === JSON.stringify(ids), 'the id-map file exists and does not match; choose a new path');
+      } finally { look.close(); }
+    } else if (idMap) {
+      writeFileSync(idMap, '', { flag: 'wx', mode: 0o600 });
+      rmSync(idMap);
+    }
     const db = openTarget(values.db, values.apply);
     try {
       const { ids, ...result } = importHistory(db, plan, { apply: values.apply });
-      // Written after the commit. Running the same command again adds nothing and writes the file again.
-      if (ids && values['id-map']) writeFileSync(values['id-map'], JSON.stringify(ids), { flag: 'wx', mode: 0o600 });
+      // Written after the commit. If that fails, run again with a new path: it adds nothing and writes the ids.
+      if (idMap && !there) writeFileSync(idMap, JSON.stringify(ids), { flag: 'wx', mode: 0o600 });
       console.log(JSON.stringify({ bundle_sha256: sha(raw), map_sha256: sha(mapRaw), ...result }, null, 2));
     } finally { db.close(); }
   } catch (error) {

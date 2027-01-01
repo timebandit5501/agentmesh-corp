@@ -124,5 +124,59 @@ test('the command applies only the reviewed files and writes the id map', t => {
   assert.equal(JSON.parse(applied.stdout).added, 4);
   assert.equal(JSON.parse(readFileSync(ids, 'utf8')).length, 4);
   assert.doesNotMatch(dry.stdout + applied.stdout + readFileSync(ids, 'utf8'), /old note|side room/, 'no message text is printed');
-  assert.equal(existsSync(join(dir, 'other.db')), false);
+  const again = run('--apply', '--bundle-sha256', b, '--map-sha256', m, '--id-map', ids);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(again.stdout).added, 0, 'the same command twice adds nothing and keeps the id map');
+  const dryIds = run('--id-map', join(dir, 'dry.json'));
+  assert.equal(dryIds.status, 1);
+  assert.match(dryIds.stderr, /needs --apply/);
+  assert.equal(existsSync(join(dir, 'dry.json')), false);
+});
+
+test('a used or unwritable id-map path stops the command before anything is written', t => {
+  const { dir, file, db } = setup(t);
+  const bundle = join(dir, 'rooms.json'), map = join(dir, 'map.json'), used = join(dir, 'used.json');
+  writeFileSync(bundle, JSON.stringify(bundleOf()));
+  writeFileSync(map, JSON.stringify(MAP));
+  writeFileSync(used, 'something else');
+  const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+  for (const path of [used, join(dir, 'no-such-folder', 'ids.json')]) {
+    const out = spawnSync(process.execPath, ['scripts/import-hub-rooms.mjs', '--bundle', bundle, '--map', map, '--db', file, '--principal', 'agt_export', '--key-id', 'k1', '--apply', '--bundle-sha256', sha(bundle), '--map-sha256', sha(map), '--id-map', path],
+      { encoding: 'utf8', env: { ...process.env, AGENTMESH_ITEM_EXPORT_VERIFY_KEY: key.toString('hex') } });
+    assert.equal(out.status, 1, out.stdout);
+  }
+  assert.equal(count(db, 'messages'), 0);
+  assert.equal(readFileSync(used, 'utf8'), 'something else');
+});
+
+test('an unmapped reader is named and refused, and only agent seats can be members', () => {
+  const data = source();
+  data.agents.splice(3, 0, identity('agt_d'));
+  assert.throws(() => plan(data), /agt_d could read room "main" on the Hub and has no mapped seat[^]*agt_d could read room "side"/);
+  data.agents[3].revoked = 1;
+  assert.equal(plan(data).planned.length, 4, 'a revoked identity needs no seat');
+  const worker = source();
+  worker.agents[1] = identity('agt_b', null, { kind: 'worker' });
+  assert.throws(() => plan(worker), /"worker-b" could not read room "main"/);
+  // What a non-agent identity wrote is still history: it is imported under its mapped name, without a seat.
+  const posted = source();
+  posted.rooms.side.push(message(2, 'agt_export', 'export note', 60));
+  const out = plan(posted, { ...MAP, agents: { ...MAP.agents, agt_export: 'exporter' } });
+  assert.equal(out.planned.at(-1).sender, 'exporter');
+  assert.throws(() => plan(posted), /no agent mapped for agt_export/);
+});
+
+test('history lands read for the owner, and rows that could wake or were changed are not taken for an import', t => {
+  const { db } = setup(t);
+  importHistory(db, plan(), { apply: true });
+  assert.deepEqual(inbox(db, 'owner'), []);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM agents WHERE name = 'agentmesh'").get().n, 0, "the hub's own name gets no read mark");
+  const first = db.prepare('SELECT min(id) AS id FROM messages').get().id;
+  for (const column of ['pinned', 'hops']) {
+    db.prepare(`UPDATE messages SET ${column} = 1 WHERE id = ?`).run(first);
+    assert.throws(() => importHistory(db, plan(), { apply: true }), /differ from the source/);
+    db.prepare(`UPDATE messages SET ${column} = 0 WHERE id = ?`).run(first);
+  }
+  db.prepare('INSERT INTO wake_deliveries (message_id, agent, created_at) VALUES (?, ?, 0)').run(first, 'lead-a');
+  assert.throws(() => importHistory(db, plan(), { apply: true }), /wake-ups attached/);
 });
