@@ -41,8 +41,8 @@ const FIELDS = {
 const CURSOR = { items: r => ({ id: r.id }), approvals: r => ({ id: r.item_id, version: r.version }), events: r => ({ event_id: r.id }) };
 const after = (stream, a, b) => stream === 'events' ? b.id > a.id : stream === 'items' ? b.id > a.id : b.item_id > a.item_id || (b.item_id === a.item_id && b.version > a.version);
 const ROW = {
-  items: r => itemId(r.id) && ['title', 'owner_id', 'verifier_id', 'room'].every(k => text(r[k])) && (r.note === null || text(r.note)) && STATUSES.includes(r.status)
-    && r.owner_id !== r.verifier_id && int(r.created_at) && int(r.updated_at) && (r.due_at === null || int(r.due_at)),
+  items: r => itemId(r.id) && ['title', 'owner_id', 'owner_name', 'verifier_id', 'verifier_name', 'created_by', 'room'].every(k => text(r[k])) && (r.note === null || text(r.note)) && STATUSES.includes(r.status)
+    && r.owner_id !== r.verifier_id && int(r.created_at) && int(r.updated_at) && int(r.due_at),
   approvals: r => itemId(r.item_id) && text(r.approver_id) && int(r.created_at),
   events: r => int(r.id, 1) && itemId(r.item_id) && ['actor_id', 'actor_name', 'action'].every(k => text(r[k])) && (r.detail === null || text(r.detail)) && int(r.created_at),
 };
@@ -106,7 +106,7 @@ export function plan(streams, map) {
       return { version: a.version, approver: agent(a.approver_id), at: a.created_at };
     });
     if (item.status === 'verified' && !approvals.some(a => a.version === item.version)) problems.add(`${item.id} is verified without an approval of its version`);
-    const due = item.due_at === null ? 'none' : new Date(item.due_at).toISOString();
+    const due = new Date(item.due_at).toISOString();
     return { source: item.id, title: item.title, body: `${item.note ? `${item.note}\n\n` : ''}Due: ${due}\nMoved from Agent Hub ${item.id}`, owner, verifier, community: room?.community, members: room?.members,
       status: item.status === 'verified' ? 'done' : item.status, version: item.version, verified_version: item.status === 'verified' ? item.version : null,
       created_at: item.created_at, updated_at: item.updated_at, approvals,
@@ -119,16 +119,6 @@ export function plan(streams, map) {
 /** Writes the tasks in one transaction, reads them back, and refuses to keep anything that differs from the plan. */
 export function importTasks(db, tasks, { importer, apply = false }) {
   assertAgent(importer);
-  const member = db.prepare('SELECT 1 FROM agent_communities WHERE agent = ? AND community = ?');
-  const closed = db.prepare('SELECT 1 FROM communities WHERE name = ? AND restricted = 1');
-  const problems = new Set();
-  for (const t of tasks) {
-    if (!closed.get(t.community)) problems.add(`community "${t.community}" is missing or not restricted`);
-    for (const who of [t.owner, t.verifier]) if (!member.get(who, t.community)) problems.add(`"${who}" is not a member of "${t.community}"`);
-    const here = db.prepare('SELECT agent FROM agent_communities WHERE community = ?').all(t.community).map(r => r.agent).filter(a => a !== OWNER && a !== SYSTEM); // The hub adds these two to every community.
-    if (here.sort().join() !== [...new Set(t.members)].filter(a => a !== OWNER && a !== SYSTEM).sort().join()) problems.add(`the members of "${t.community}" are not exactly the mapped members`);
-  }
-  need(!problems.size, `not importable:\n  ${[...problems].join('\n  ')}`);
   const find = db.prepare('SELECT * FROM items WHERE creator = ? AND idempotency_key = ?');
   const read = source => {
     const row = find.get(importer, `hub:${source}`);
@@ -139,8 +129,22 @@ export function importTasks(db, tasks, { importer, apply = false }) {
   };
   const sorted = tasks.map(({ members, ...t }) => ({ ...t, approvals: [...t.approvals].sort((a, b) => a.version - b.version) }));
   const report = { tasks: tasks.length, approvals: tasks.reduce((n, t) => n + t.approvals.length, 0), events: tasks.reduce((n, t) => n + t.events.length, 0), source_digest: digest(sorted) };
+  // Read inside the write transaction when applying, so nobody can change who is in a community between the check and the insert.
+  const checkCommunities = () => {
+    const member = db.prepare('SELECT 1 FROM agent_communities WHERE agent = ? AND community = ?');
+    const closed = db.prepare('SELECT 1 FROM communities WHERE name = ? AND restricted = 1');
+    const problems = new Set();
+    for (const t of tasks) {
+      if (!closed.get(t.community)) problems.add(`community "${t.community}" is missing or not restricted`);
+      for (const who of [t.owner, t.verifier]) if (!member.get(who, t.community)) problems.add(`"${who}" is not a member of "${t.community}"`);
+      const here = db.prepare('SELECT agent FROM agent_communities WHERE community = ?').all(t.community).map(r => r.agent).filter(a => a !== OWNER && a !== SYSTEM); // The hub adds these two to every community.
+      if (here.sort().join() !== [...new Set(t.members)].filter(a => a !== OWNER && a !== SYSTEM).sort().join()) problems.add(`the members of "${t.community}" are not exactly the mapped members`);
+    }
+    need(!problems.size, `not importable:\n  ${[...problems].join('\n  ')}`);
+  };
   const differs = t => { const existing = read(t.source); need(!existing || digest(existing) === digest(t), `${t.source} is already here and differs; import into a fresh database`); return existing; };
   const write = () => {
+    checkCommunities();
     let added = 0;
     for (const t of sorted) {
       if (differs(t)) continue;
@@ -155,6 +159,7 @@ export function importTasks(db, tasks, { importer, apply = false }) {
     return { ...report, added, destination_digest: digest(back) };
   };
   if (apply) return { applied: true, ...tx(db, write) };
+  checkCommunities();
   sorted.forEach(differs);
   return { applied: false, ...report };
 }

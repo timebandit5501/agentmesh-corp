@@ -103,3 +103,19 @@ test('a dry run never creates, upgrades or writes a database', t => {
   t.after(() => db.close());
   assert.throws(() => db.exec('CREATE TABLE t (x)'), /readonly/);
 });
+
+test('a community changed just before the write is caught inside it, and nothing is written', t => {
+  const db = setup(t);
+  const racing = new Proxy(db, { get: (real, key) => key === 'exec'
+    ? sql => { if (sql === 'BEGIN IMMEDIATE') real.prepare("INSERT INTO agent_communities (agent, community) VALUES ('outsider', 'hub-main')").run(); return real.exec(sql); }
+    : typeof real[key] === 'function' ? real[key].bind(real) : real[key] });
+  assert.throws(() => importTasks(racing, tasks(), { importer: 'prez', apply: true }), /not exactly the mapped members/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM items').get().n, 0);
+});
+
+test('a signed row with a missing name or due date is refused', () => {
+  for (const [field, value] of [['owner_name', null], ['verifier_name', 7], ['created_by', null], ['due_at', null]]) {
+    const data = rows(); data.items[0][field] = value;
+    assert.throws(() => verifyBundle(bundleOf(data), who), /row is malformed/, field);
+  }
+});
