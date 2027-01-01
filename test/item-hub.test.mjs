@@ -1,7 +1,7 @@
 // Hub-compatible tasks (items in a community), the verifier's limits, hand-over, and the upgrade backup.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { useCorp } from '../src/core/corp.mjs';
@@ -127,4 +127,54 @@ test('an upgrade keeps a backup of the older database, and restoring it rolls ba
   assert.equal(check.prepare('PRAGMA user_version').get().user_version, old);
   assert.equal(check.prepare('SELECT title FROM items').get().title, 'kept');
   assert.equal(check.prepare("SELECT count(*) AS n FROM pragma_table_info('items') WHERE name = 'verifier'").get().n, 0);
+});
+
+test('a scoped seat cannot be given a task it could not see, even in an open community', t => {
+  const db = setup(t);
+  defineCommunity(db, { name: 'lobby', restricted: false });
+  code(() => hubTask(db, { assignee: 'seat', community: 'lobby' }), 'invalid');
+  code(() => createItem(db, 'prez', { title: 'native', assignee: 'seat' }), 'invalid');
+  const item = hubTask(db, { community: 'lobby' });
+  code(() => assignItem(db, 'prez', item.id, 'seat', 1), 'invalid');
+  assert.equal(listItems(db, { viewer: 'prez' }).length, 1);
+});
+
+test('a scoped seat cannot be named verifier, before or after it becomes scoped', t => {
+  const db = setup(t);
+  code(() => hubTask(db, { verifier: 'seat' }), 'invalid');
+  code(() => createItem(db, 'prez', { title: 'native', assignee: 'lead-a', verifier: 'seat' }), 'invalid');
+  hubTask(db);
+  assert.throws(() => useCorp(db, { chain: CHAIN, scoped: ['worker-b'] }), /cannot be scoped while it verifies/);
+});
+
+test('the HTTP list filters by verified like the MCP tool', async t => {
+  const db = setup(t), item = hubTask(db);
+  updateItem(db, 'lead-a', item.id, 'done', '', 1);
+  approveItem(db, 'worker-b', item.id, 1);
+  updateItem(db, 'worker-b', item.id, 'verified', '', 1);
+  const token = 'verifier-token-'.repeat(3), server = serveHub({ db, repos: [] }, { tokens: { 'worker-b': token }, port: 0 });
+  await listening(server);
+  t.after(() => { server.closeAllConnections(); return new Promise(done => server.close(done)); });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/items?status=verified`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items.map(i => i.id), [item.id]);
+});
+
+test('an older backup is kept aside and a fresh one is taken at the next upgrade', t => {
+  const dir = dirOf(t), file = join(dir, 'mesh.db'), old = MIGRATIONS.length - 1, backup = `${file}.v${old}.bak`;
+  const make = (path, title) => {
+    const db = new DatabaseSync(path);
+    for (const sql of MIGRATIONS.slice(0, old)) db.exec(sql);
+    db.exec(`PRAGMA user_version = ${old}`);
+    db.prepare("INSERT INTO items (title, body, owner, creator, created_at, updated_at) VALUES (?, '', 'lead-a', 'prez', 1, 1)").run(title);
+    db.close();
+  };
+  make(backup, 'stale');
+  make(file, 'current');
+  openDb(file).close();
+  const title = path => { const db = new DatabaseSync(path); try { return db.prepare('SELECT title FROM items').get().title; } finally { db.close(); } };
+  assert.equal(title(backup), 'current');
+  const aside = readdirSync(dir).filter(name => name.startsWith(`mesh.db.v${old}.bak.`) && /\.\d+$/.test(name));
+  assert.equal(aside.length, 1);
+  assert.equal(title(join(dir, aside[0])), 'stale');
 });

@@ -52,6 +52,13 @@ export function makeCorp(raw) {
   };
 }
 
+/** Rules are not switched on over unfinished tasks that they would leave impossible to finish. */
+const assertBindings = (db, corp) => {
+  const open = db.prepare("SELECT id, verifier FROM items WHERE verifier IS NOT NULL AND status IN ('open', 'in_progress', 'blocked', 'done') AND verified_version IS NOT version").all();
+  const stuck = open.find(item => corp.isScoped(item.verifier));
+  if (stuck) throw new Error(`config.local: "${stuck.verifier}" cannot be scoped while it verifies unfinished item #${stuck.id}`);
+};
+
 const loaded = new WeakMap();
 /** The rules for this database, or null when the corp tweaks are off. Read once per connection; restart to change them. */
 export function corpOf(db) {
@@ -61,14 +68,19 @@ export function corpOf(db) {
   if (file) {
     const path = join(dirname(file), 'config.local.yaml');
     if (existsSync(path)) {
-      try { corp = makeCorp(parse(readFileSync(path, 'utf8'))); } catch (error) { throw new Error(`${path}: ${error.message}`); } // A broken table must not mean "no rules".
+      try { corp = makeCorp(parse(readFileSync(path, 'utf8'))); assertBindings(db, corp); } catch (error) { throw new Error(`${path}: ${error.message}`); } // A broken table must not mean "no rules".
     }
   }
   loaded.set(db, corp);
   return corp;
 }
 /** For tests and for code that already holds the rules. */
-export const useCorp = (db, corp) => { loaded.set(db, corp ? (corp.canAssign ? corp : makeCorp(corp)) : null); return corpOf(db); };
+export const useCorp = (db, corp) => {
+  const rules = corp ? (corp.canAssign ? corp : makeCorp(corp)) : null;
+  if (rules) assertBindings(db, rules);
+  loaded.set(db, rules);
+  return rules;
+};
 
 /** Throws unless `me` outranks `target`. No-op when the corp tweaks are off. */
 export function assertCanAssign(db, me, target) {

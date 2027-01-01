@@ -63,7 +63,7 @@ async function route(db, me, { method, path, query, body }) {
   }
   if (path === '/v1/messages' && method === 'POST') return { status: 201, data: post(db, me, checkJson(message, await body())) };
   if (path === '/v1/items' && method === 'GET') {
-    const wanted = check(z.strictObject({ assignee: name.optional(), status: z.enum([...STATUSES, 'decided']).optional(), open: z.enum(['0', '1']).optional() }), Object.fromEntries(query));
+    const wanted = check(z.strictObject({ assignee: name.optional(), status: z.enum([...STATUSES, VERIFIED, 'decided']).optional(), open: z.enum(['0', '1']).optional() }), Object.fromEntries(query));
     return { status: 200, data: { items: listItems(db, { viewer: me, assignee: wanted.assignee, status: wanted.status, open: wanted.open === '1' }) } };
   }
   if (path === '/v1/items' && method === 'POST') return { status: 201, data: { item: createItem(db, me, checkJson(itemNew, await body())) } };

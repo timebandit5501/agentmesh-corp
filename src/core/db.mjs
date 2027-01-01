@@ -1,5 +1,5 @@
 // The single source of truth: one SQLite file in WAL mode, shared by every process on this machine.
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from './sqlite.mjs';
@@ -126,7 +126,7 @@ export function tx(db, fn) {
 function backupBeforeUpgrade(db, file) {
   const { user_version: version } = db.prepare('PRAGMA user_version').get();
   const backup = `${file}.v${version}.bak`;
-  if (!version || version >= MIGRATIONS.length || existsSync(backup)) return;
+  if (!version || version >= MIGRATIONS.length) return;
   const part = `${backup}.${process.pid}.part`;
   rmSync(part, { force: true });
   closeSync(openSync(part, 'wx', 0o600)); // VACUUM INTO accepts an empty file and keeps its mode.
@@ -134,8 +134,9 @@ function backupBeforeUpgrade(db, file) {
   const copy = new DatabaseSync(part);
   const copied = copy.prepare('PRAGMA user_version').get().user_version;
   copy.close();
-  if (copied === version) renameSync(part, backup);
-  else rmSync(part, { force: true }); // Another process upgraded first, and it has made the backup.
+  if (copied !== version) return rmSync(part, { force: true }); // Another process upgraded first, and it has made the backup.
+  if (existsSync(backup)) renameSync(backup, `${backup}.${Math.round(statSync(backup).mtimeMs)}`); // From an earlier upgrade: kept, never mistaken for this one.
+  renameSync(part, backup);
 }
 
 export function openDb(file = join(meshHome(), 'mesh.db')) {

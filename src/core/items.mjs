@@ -35,6 +35,10 @@ const known = (db, name) => corpOf(db)?.known(name) ?? Boolean(db.prepare('SELEC
 const assertSeats = (db, community, ...names) => {
   for (const name of names) if (!known(db, name) || !canSee(db, name, community)) throw new MeshError('invalid', `"${name}" is not a known agent with access to community "${community}"`);
 };
+/** A scoped seat must be able to see what it is given: only tasks in a community that lists it. */
+const assertScopedCanHold = (db, name, community) => {
+  if (isScoped(db, name) && !(community && db.prepare('SELECT 1 FROM agent_communities WHERE agent = ? AND community = ?').get(name, community))) throw new MeshError('invalid', `"${name}" is a scoped seat: it can only own a task in a community that lists it as a member`);
+};
 const assertVersion = (item, expected) => {
   if (expected === undefined && item.community) throw new MeshError('invalid', `Item #${item.id} needs expected_version: it is at version ${item.version}`);
   if (expected !== undefined && expected !== item.version) throw new MeshError('conflict', `Item #${item.id} is at version ${item.version}, not ${expected}. Read it again before changing it`);
@@ -75,8 +79,10 @@ export function createItem(db, me, { title, body = '', assignee = me, verifier =
     if (verifier === null) throw new MeshError('invalid', 'A task in a community needs a verifier');
     assertSeats(db, community, assignee, verifier);
   }
+  assertScopedCanHold(db, assignee, community);
   if (verifier !== null) {
     assertAgent(verifier);
+    if (isScoped(db, verifier)) throw new MeshError('invalid', `"${verifier}" is a scoped seat and cannot verify`);
     if (verifier === assignee) throw new MeshError('invalid', 'The owner and the verifier must be different agents');
   }
   if (key !== null) text(key, MAX_TITLE, 'An idempotency key', 1);
@@ -105,6 +111,7 @@ export function assignItem(db, me, id, to, expectedVersion) {
     assertMayGive(db, me, to);
     if (to === item.verifier) throw new MeshError('invalid', `"${to}" verifies item #${id}, so it cannot also own it`);
     if (item.community) assertSeats(db, item.community, to);
+    assertScopedCanHold(db, to, item.community);
     if (to !== item.owner) {
       // A hand-over starts a new version. Reviewed work goes back to open: the new owner has not said it is done.
       const status = item.verifier && item.status === 'done' ? 'open' : item.status;
