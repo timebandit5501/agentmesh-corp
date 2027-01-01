@@ -2,7 +2,7 @@
 // so a second approval, a late worker or a run that was already replaced can never overwrite the current state.
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { assertCanAssign } from './corp.mjs';
+import { assertCanAssign, corpOf } from './corp.mjs';
 import { MeshError, tx } from './db.mjs';
 import { MAX_BODY, MAX_HOPS, insertMessage, runDepth } from './forum.mjs';
 import { approvalText, assertOwner, challengeOf, checkProof, hasPasskey, markUsed } from './owner.mjs';
@@ -95,6 +95,7 @@ export function delegate(db, me, { target, prompt, skill = null, contextId, thre
   assertOwner(db, me, false); // The board has no way to give out work yet.
   assertAgent(target);
   assertCanAssign(db, me, target);
+  if (corpOf(db)?.isScoped(me) || corpOf(db)?.isScoped(target)) throw new MeshError('forbidden', 'Scoped seats cannot give or be given delegated tasks');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new MeshError('invalid', 'A task needs a prompt');
   if (!MODES.includes(targetMode)) throw new MeshError('invalid', `target_mode must be one of ${MODES.join(', ')}`);
   if (![0, 1, 2].includes(tier)) throw new MeshError('invalid', 'action_tier must be 0, 1 or 2');

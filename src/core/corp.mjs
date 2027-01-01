@@ -13,7 +13,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import { MeshError } from './db.mjs';
+import { MeshError, tx } from './db.mjs';
 import { OWNER, SYSTEM, assertAgent } from './scopes.mjs';
 
 const name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, 'use 1-32 lowercase letters, digits or hyphens');
@@ -40,7 +40,7 @@ export function makeCorp(raw) {
   const president = chain[1][0], depth = chain.length;
   const rankOf = who => who === SYSTEM ? 0 : rank.get(who) ?? depth; // An agent that is not in the table sits below everyone.
   return {
-    isScoped: who => scoped.includes(who),
+    scoped, isScoped: who => scoped.includes(who),
     president, wake: new Map(Object.entries(wake)), wakeMax, known: name => rank.has(name),
     rank: rankOf,
     /** Strictly above: nobody gives work to their own rank or to a superior. */
@@ -59,6 +59,16 @@ const assertBindings = (db, corp) => {
   if (stuck) throw new Error(`config.local: "${stuck.verifier}" cannot be scoped while it verifies unfinished item #${stuck.id}`);
 };
 
+/** A scoped seat reads only communities that list it. Written only when it differs. */
+const syncScoped = (db, corp) => {
+  const want = [...(corp?.scoped ?? [])].sort().join(), have = db.prepare('SELECT agent FROM scoped_seats ORDER BY agent').all().map(row => row.agent).join();
+  if (want === have) return;
+  tx(db, () => {
+    db.prepare('DELETE FROM scoped_seats').run();
+    for (const agent of corp?.scoped ?? []) db.prepare('INSERT OR IGNORE INTO scoped_seats (agent) VALUES (?)').run(agent);
+  });
+};
+
 const loaded = new WeakMap();
 /** The rules for this database, or null when the corp tweaks are off. Read once per connection; restart to change them. */
 export function corpOf(db) {
@@ -71,6 +81,7 @@ export function corpOf(db) {
       try { corp = makeCorp(parse(readFileSync(path, 'utf8'))); assertBindings(db, corp); } catch (error) { throw new Error(`${path}: ${error.message}`); } // A broken table must not mean "no rules".
     }
   }
+  syncScoped(db, corp);
   loaded.set(db, corp);
   return corp;
 }
@@ -78,6 +89,7 @@ export function corpOf(db) {
 export const useCorp = (db, corp) => {
   const rules = corp ? (corp.canAssign ? corp : makeCorp(corp)) : null;
   if (rules) assertBindings(db, rules);
+  syncScoped(db, rules);
   loaded.set(db, rules);
   return rules;
 };

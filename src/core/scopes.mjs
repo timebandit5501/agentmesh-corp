@@ -33,7 +33,7 @@ export const trustOf = (me, proven = false) => me === OWNER && proven ? 'owner_v
 export const shownTrust = (sender, trust) => sender === OWNER && trust === 'peer_agent' ? 'owner_unverified' : trust;
 
 /** SQL condition limiting rows to communities that :me may read. Pass a table alias when the query joins. */
-export const visible = (alias = '') => `${alias && `${alias}.`}community IN (SELECT name FROM communities WHERE restricted = 0 UNION SELECT community FROM agent_communities WHERE agent = :me)`;
+export const visible = (alias = '') => `${alias && `${alias}.`}community IN (SELECT name FROM communities WHERE restricted = 0 AND :me NOT IN (SELECT agent FROM scoped_seats) UNION SELECT community FROM agent_communities WHERE agent = :me)`;
 
 export const canSee = (db, me, community) => Boolean(db.prepare(`SELECT 1 FROM (SELECT :community AS community) WHERE ${visible()}`).get({ me, community }));
 

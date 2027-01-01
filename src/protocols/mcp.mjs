@@ -15,6 +15,7 @@ import { reconcile } from '../core/reconciler.mjs';
 import { claimRefused, claimsIn, refused } from '../core/refusals.mjs';
 import { assertAgent } from '../core/scopes.mjs';
 import { cancel, delegate, getTask, listTasks, respond, waitForTask } from '../core/tasks.mjs';
+import { corpOf } from '../core/corp.mjs';
 
 export const { version: VERSION } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 export const MAX_WAIT_SECONDS = 15; // Remote MCP hosts often give up at 30s, so no call may come close to that.
@@ -122,13 +123,17 @@ export class StdioTransport extends StdioServerTransport {
 }
 
 /** ctx: { db, repos }. `me` comes from a token or the local environment, never from a tool argument. */
+// Everything a scoped seat may call. A tool added later is refused to it until it is listed here.
+const SCOPED_TOOLS = new Set(['forum_inbox', 'forum_send', 'forum_history', 'item_list', 'item_update']);
+
 export function meshServer({ db, repos = [], host = hostname(), channel = false, pollMs = 3000 }, me) {
   assertAgent(me);
   const server = new McpServer({ name: 'agentmesh', version: VERSION }, { instructions: instructions(me), ...(channel && { capabilities: { experimental: { 'claude/channel': {} } } }) });
   if (channel) pushMail(server, db, me, pollMs);
   const tools = new Map();
   guard(server, me, message => claimsOf(message, tools));
-  const tool = (title, description, inputSchema, annotations, run) => tools.set(title, inputSchema) && server.registerTool(title, { description, inputSchema, annotations: { openWorldHint: false, ...annotations } }, async args => {
+  const scoped = Boolean(corpOf(db)?.isScoped(me));
+  const tool = (title, description, inputSchema, annotations, run) => (!scoped || SCOPED_TOOLS.has(title)) && tools.set(title, inputSchema) && server.registerTool(title, { description, inputSchema, annotations: { openWorldHint: false, ...annotations } }, async args => {
     try {
       touch(db, me);
       const done = await run(args);
