@@ -2,27 +2,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { DatabaseSync } from '../src/core/sqlite.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { useCorp } from '../src/core/corp.mjs';
 import { openDb } from '../src/core/db.mjs';
 import { itemHistory, listItems, updateItem } from '../src/core/items.mjs';
 import { defineCommunity } from '../src/core/scopes.mjs';
-import { canonical, importTasks, plan, verifyBundle } from '../scripts/import-hub-items.mjs';
+import { canonical, importTasks, openTarget, plan, verifyBundle } from '../scripts/import-hub-items.mjs';
 
 const key = randomBytes(32), who = { key, principal: 'agt_export', keyId: 'k1' };
-const MAP = { importer: 'prez', agents: { agt_a: 'lead-a', agt_b: 'worker-b' }, rooms: { main: 'hub-main' } };
+const MAP = { importer: 'prez', agents: { agt_a: 'lead-a', agt_b: 'worker-b' }, rooms: { main: { community: 'hub-main', members: ['prez', 'lead-a', 'worker-b'] } } };
 const row = (id, status, version) => ({ id, title: `Task ${id} é`, owner_id: 'agt_a', owner_name: 'a', verifier_id: 'agt_b', verifier_name: 'b', due_at: 1800000000000, room: 'main', status, version, note: 'made up \u007f 😀', created_at: 1, updated_at: 2, created_by: 'agt_a' });
 const rows = () => ({
   items: [row('itm_one', 'verified', 2), row('itm_two', 'open', 1)],
   approvals: [{ item_id: 'itm_one', version: 2, approver_id: 'agt_b', created_at: 3 }],
   events: [{ id: 1, item_id: 'itm_one', version: 1, actor_id: 'agt_a', actor_name: 'a', action: 'create', detail: 'x', created_at: 1 }, { id: 2, item_id: 'itm_two', version: 1, actor_id: 'agt_zz', actor_name: 'gone', action: 'create', detail: 'y', created_at: 1 }],
 });
-export function bundleOf(data, signKey = key) {
+export function bundleOf(data, signKey = key, change = page => page) {
   const counts = { items: data.items.length, approvals: data.approvals.length, events: data.events.length };
   const page = (stream, list) => {
-    const payload = { format: 'agentmesh-item-export/v1', key_id: 'k1', principal: 'agt_export', issued_at: 10, ok: true, revision: 2, counts, stream, after: null, next: null, rows: list };
+    const payload = change({ format: 'agentmesh-item-export/v1', key_id: 'k1', principal: 'agt_export', issued_at: 10, ok: true, revision: 2, counts, stream, after: null, next: null, rows: list });
     return { ...payload, signature: createHmac('sha256', signKey).update(canonical(payload)).digest('hex') };
   };
   return { manifest: page('manifest', []), pages: { items: [page('items', data.items)], approvals: [page('approvals', data.approvals)], events: [page('events', data.events)] }, final_manifest: page('manifest', []) };
@@ -47,7 +48,7 @@ test('a dry run writes nothing; applying keeps version, approval, verification a
   assert.deepEqual([one.status, one.version, one.approved_version, two.status], ['verified', 2, 2, 'open']);
   assert.match(one.body, /Due: 2027-01-15/);
   assert.equal(listItems(db, { viewer: 'outsider' }).length, 0);
-  assert.deepEqual(itemHistory(db, two.id, 'lead-a').map(e => [e.actor, e.kind]), [['gone', 'hub:create']]);
+  assert.deepEqual(itemHistory(db, two.id, 'lead-a').map(e => [e.actor, e.kind]), [['hub:agt_zz', 'hub:create']]);
   assert.equal(db.prepare('SELECT count(*) AS n FROM messages').get().n + db.prepare('SELECT count(*) AS n FROM wake_deliveries').get().n, 0, 'nothing is sent or woken');
   assert.equal(updateItem(db, 'lead-a', two.id, 'done', '', 1).status, 'done', 'work carries on here');
   assert.throws(() => importTasks(db, tasks(), { importer: 'prez', apply: true }), /already here and differs/);
@@ -62,8 +63,43 @@ test('tampering, unmapped agents and a community without the agents stop the who
   const short = bundleOf(rows());
   short.pages.events = [];
   assert.throws(() => verifyBundle(short, who), /no events pages/);
+  const twice = rows(); twice.events.push(twice.events[1]);
+  assert.throws(() => verifyBundle(bundleOf(twice), who), /repeat or are out of order/);
+  const doubled = rows(); doubled.approvals.push(doubled.approvals[0]);
+  assert.throws(() => verifyBundle(bundleOf(doubled), who), /repeat or are out of order/);
+  const extra = rows(); extra.items[0].secret = 'x';
+  assert.throws(() => verifyBundle(bundleOf(extra), who), /row is malformed/);
+  assert.throws(() => verifyBundle(bundleOf(rows(), key, page => page.stream === 'items' ? { ...page, next: { id: 'itm_zzz' } } : page), who), /do not chain/);
+  assert.throws(() => plan(verifyBundle(bundleOf(rows()), who), { ...MAP, agents: { agt_a: 'lead-a', agt_b: 'lead-a' } }), /map to the same target/);
+  defineCommunity(db, { name: 'hub-main', members: ['prez', 'lead-a', 'worker-b', 'outsider'] });
+  assert.throws(() => importTasks(db, tasks(), { importer: 'prez' }), /not exactly the mapped members/);
   assert.throws(() => plan(verifyBundle(bundleOf(rows()), who), { ...MAP, agents: { agt_a: 'lead-a' } }), /no agent mapped for agt_b/);
   defineCommunity(db, { name: 'hub-main', members: ['prez', 'lead-a'] });
   assert.throws(() => importTasks(db, tasks(), { importer: 'prez', apply: true }), /"worker-b" is not a member/);
   assert.equal(listItems(db, { viewer: 'prez' }).length, 0);
+});
+
+test('an approval by an earlier verifier is kept as history and approves nothing now', () => {
+  const data = rows();
+  data.items[0] = { ...row('itm_one', 'done', 3) };
+  data.approvals = [{ item_id: 'itm_one', version: 2, approver_id: 'agt_old', created_at: 3 }];
+  const [one] = plan(verifyBundle(bundleOf(data), who), { ...MAP, agents: { ...MAP.agents, agt_old: 'former' } });
+  assert.deepEqual([one.approvals, one.verified_version], [[{ version: 2, approver: 'former', at: 3 }], null]);
+});
+
+test('a dry run never creates, upgrades or writes a database', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const missing = join(dir, 'none.db'), old = join(dir, 'old.db'), current = join(dir, 'new.db');
+  assert.throws(() => openTarget(missing, false), /does not exist/);
+  assert.ok(!existsSync(missing));
+  const raw = new DatabaseSync(old); raw.exec('CREATE TABLE t (x); PRAGMA user_version = 9'); raw.close();
+  const before = readFileSync(old);
+  for (const apply of [false, true]) assert.throws(() => openTarget(old, apply), /schema version 9/);
+  assert.deepEqual(readFileSync(old), before);
+  assert.ok(!existsSync(`${old}.bak`));
+  openDb(current).close();
+  const db = openTarget(current, false);
+  t.after(() => db.close());
+  assert.throws(() => db.exec('CREATE TABLE t (x)'), /readonly/);
 });
