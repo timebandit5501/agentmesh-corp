@@ -11,6 +11,7 @@ import { checkHeaders, checkJson, checkQuery, headerClaims, ownerClaims, refused
 import { agentCard, cancelTask, handleRpc, hubCard, readTask } from './a2a.mjs';
 import { meshServer } from './mcp.mjs';
 import { rest } from './rest.mjs';
+import { corpOf } from '../core/corp.mjs';
 
 const MAX_REQUEST = 1_048_576;
 const digest = value => createHash('sha256').update(value).digest();
@@ -72,6 +73,8 @@ export async function listening(server, asked = 0, tries = 20) {
   return listening(server.listen({ port: 0, host: at?.address ?? '127.0.0.1', exclusive: true }), 0, tries - 1);
 }
 
+const SCOPED_ROUTES = [['POST', /^\/v1\/inbox$/], ['GET', /^\/v1\/messages$/], ['POST', /^\/v1\/messages$/], ['GET', /^\/v1\/items$/], ['GET', /^\/v1\/items\/\d+\/history$/], ['POST', /^\/v1\/items\/\d+\/status$/]];
+
 /** ctx: { db, repos, host? }. publicUrl is what other machines use to reach this hub, for the agent cards. */
 export function serveHub(ctx, { tokens = {}, host = '127.0.0.1', port = 9100, publicUrl } = {}) {
   const identify = authenticator(tokens);
@@ -83,6 +86,8 @@ export function serveHub(ctx, { tokens = {}, host = '127.0.0.1', port = 9100, pu
       await server.connect(transport);
       return transport.handleRequest(req, res);
     }
+    // A scoped seat has these routes and no others: no agent cards, A2A, tasks, briefs or pulses.
+    if (corpOf(ctx.db)?.isScoped(me) && !SCOPED_ROUTES.some(([method, pattern]) => method === req.method && pattern.test(path))) throw new MeshError('forbidden', `"${me}" is a scoped seat and cannot use this route`);
     const base = publicUrl ?? `http://${req.headers.host}`;
     const agent = /^\/agents\/([a-z0-9][a-z0-9-]{0,31})(\/a2a|\/\.well-known\/agent-card\.json)$/.exec(path);
     if (agent?.[2] === '/a2a' && req.method === 'POST') return handleRpc(ctx, me, agent[1], await readBody(req), res);
