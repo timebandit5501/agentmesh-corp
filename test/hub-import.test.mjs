@@ -1,8 +1,9 @@
 // Moving tasks from a signed Hub export, with made-up agents and text.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from '../src/core/sqlite.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -118,4 +119,36 @@ test('a signed row with a missing name or due date is refused', () => {
     const data = rows(); data.items[0][field] = value;
     assert.throws(() => verifyBundle(bundleOf(data), who), /row is malformed/, field);
   }
+});
+
+test('reserved or invalid names anywhere in the map are refused', () => {
+  const streams = verifyBundle(bundleOf(rows()), who);
+  for (const bad of ['owner', 'agentmesh', 'No Spaces']) {
+    for (const map of [{ ...MAP, agents: { ...MAP.agents, agt_a: bad } }, { ...MAP, agents: { ...MAP.agents, agt_b: bad } }, { ...MAP, agents: { ...MAP.agents, agt_old: bad } },
+      { ...MAP, rooms: { main: { community: 'hub-main', members: [...MAP.rooms.main.members, bad] } } }]) assert.throws(() => plan(streams, map), /reserved|name/i, bad);
+  }
+});
+
+test('the command applies only the reviewed bundle and map', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-')), path = name => join(dir, name), script = new URL('../scripts/import-hub-items.mjs', import.meta.url).pathname;
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const db = openDb(path('mesh.db'));
+  defineCommunity(db, { name: 'hub-main', members: ['prez', 'lead-a', 'worker-b'] });
+  db.close();
+  writeFileSync(path('b.json'), JSON.stringify(bundleOf(rows())));
+  writeFileSync(path('m.json'), JSON.stringify(MAP));
+  const sha = name => createHash('sha256').update(readFileSync(path(name))).digest('hex');
+  const run = (...extra) => spawnSync(process.execPath, [script, '--bundle', path('b.json'), '--map', path('m.json'), '--db', path('mesh.db'), '--principal', 'agt_export', '--key-id', 'k1', ...extra],
+    { encoding: 'utf8', env: { ...process.env, AGENTMESH_ITEM_EXPORT_VERIFY_KEY: key.toString('hex') } });
+  const count = () => { const d = openTarget(path('mesh.db'), false); try { return d.prepare('SELECT count(*) AS n FROM items').get().n; } finally { d.close(); } };
+  assert.equal(JSON.parse(run().stdout).bundle_sha256, sha('b.json'));
+  const wrong = '0'.repeat(64);
+  for (const hashes of [[], ['--bundle-sha256', wrong, '--map-sha256', sha('m.json')], ['--bundle-sha256', sha('b.json'), '--map-sha256', wrong]]) {
+    const answer = run('--apply', ...hashes);
+    assert.equal(answer.status, 1);
+    assert.match(answer.stderr, /--bundle-sha256/);
+    assert.equal(count(), 0);
+  }
+  assert.equal(run('--apply', '--bundle-sha256', sha('b.json'), '--map-sha256', sha('m.json')).status, 0);
+  assert.equal(count(), 2);
 });

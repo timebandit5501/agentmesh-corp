@@ -3,6 +3,7 @@
 // Without --apply it opens the database read only, and checks and reports. The database must exist already, at this schema version. It is all or nothing, it never wakes anybody or posts a message, and it prints no task text.
 //
 //   AGENTMESH_ITEM_EXPORT_VERIFY_KEY=<hex> node scripts/import-hub-items.mjs --bundle b.json --map map.json --db mesh.db --principal <id> --key-id <id> [--apply]
+// --apply also needs --bundle-sha256 and --map-sha256, as printed by the dry run that was reviewed.
 //
 // map.json: { "importer": "<agent>", "agents": { "<hub agent id>": "<agent>" },
 //             "rooms": { "<hub room>": { "community": "<restricted community>", "members": ["<agent>", ...] } } }
@@ -94,6 +95,10 @@ export function plan(streams, map) {
   const problems = new Set();
   const once = (values, what) => { if (new Set(values).size !== values.length) problems.add(`two Hub ${what} map to the same target`); };
   once(Object.values(map.agents ?? {}), 'agents');
+  // Every name in the map, used or not. "owner" and the hub's own name are refused here, because the hub puts both in every community.
+  for (const name of [...Object.values(map.agents ?? {}), ...Object.values(map.rooms ?? {}).flatMap(r => Array.isArray(r?.members) ? r.members : [])]) {
+    try { assertAgent(name); } catch (error) { problems.add(error.message); }
+  }
   once(Object.values(map.rooms ?? {}).map(r => r?.community), 'rooms');
   const agent = hubId => map.agents?.[hubId] ?? (problems.add(`no agent mapped for ${hubId}`), hubId);
   const tasks = streams.items.map(item => {
@@ -176,17 +181,19 @@ export function openTarget(file, apply) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const { values } = parseArgs({ options: { bundle: { type: 'string' }, map: { type: 'string' }, db: { type: 'string' }, principal: { type: 'string' }, 'key-id': { type: 'string' }, apply: { type: 'boolean', default: false } } });
+  const { values } = parseArgs({ options: { bundle: { type: 'string' }, map: { type: 'string' }, db: { type: 'string' }, principal: { type: 'string' }, 'key-id': { type: 'string' }, apply: { type: 'boolean', default: false }, 'bundle-sha256': { type: 'string' }, 'map-sha256': { type: 'string' } } });
   const key = Buffer.from(process.env.AGENTMESH_ITEM_EXPORT_VERIFY_KEY ?? '', 'hex');
   if (!values.bundle || !values.map || !values.db || !values.principal || !values['key-id'] || key.length < 32) {
-    console.error('Usage: AGENTMESH_ITEM_EXPORT_VERIFY_KEY=<hex> node scripts/import-hub-items.mjs --bundle b.json --map map.json --db mesh.db --principal <id> --key-id <id> [--apply]');
+    console.error('Usage: AGENTMESH_ITEM_EXPORT_VERIFY_KEY=<hex> node scripts/import-hub-items.mjs --bundle b.json --map map.json --db mesh.db --principal <id> --key-id <id> [--apply --bundle-sha256 <hex> --map-sha256 <hex>]');
     process.exit(2);
   }
   try {
     const raw = readFileSync(values.bundle), mapRaw = readFileSync(values.map);
+    const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+    // Applying writes exactly the files that were reviewed, and this is checked before the database is opened.
+    if (values.apply) need(values['bundle-sha256'] === sha(raw) && values['map-sha256'] === sha(mapRaw), '--apply needs --bundle-sha256 and --map-sha256 matching these files; run without --apply, review, then pass the printed values');
     const streams = verifyBundle(JSON.parse(raw), { key, principal: values.principal, keyId: values['key-id'] });
     const map = JSON.parse(mapRaw), tasks = plan(streams, map);
-    const sha = bytes => createHash('sha256').update(bytes).digest('hex');
     const db = openTarget(values.db, values.apply);
     try { console.log(JSON.stringify({ bundle_sha256: sha(raw), map_sha256: sha(mapRaw), ...importTasks(db, tasks, { importer: map.importer, apply: values.apply }) }, null, 2)); } finally { db.close(); }
   } catch (error) {
